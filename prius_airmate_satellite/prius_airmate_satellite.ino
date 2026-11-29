@@ -317,6 +317,8 @@ static void powerSetup() {
 void setup() {
 #if SAT_LOG
   Serial.begin(115200);
+  Serial.setTxTimeoutMs(0);     // USB log must never block the loop: with a host attached but not reading,
+                                // each log line would otherwise stall ~100 ms+ (seen on the bench: 10 s commands)
   uint32_t t0 = millis();
   while (!Serial && millis() - t0 < 1500) delay(10);
 #endif
