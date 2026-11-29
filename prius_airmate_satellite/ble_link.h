@@ -132,6 +132,7 @@ static const char CAR_CONTEXT[] = "prius-car-auth-v1";
 static uint8_t carNonce[32], satNonce[32];
 static bool haveNonces = false;
 static bool authenticated = false;
+static volatile uint32_t lastCarRxMs = 0;   // last authenticated car message (car app heartbeat)
 
 // MSG = "prius-sat-auth-v1" + car_nonce + sat_nonce + car_fp + sat_fp + transport
 static size_t satMessage(uint8_t* m) {
@@ -275,6 +276,7 @@ static void onAuthResult(JsonObject d) {
   if (!d["cert"].isNull()) { serializeJson(d["cert"], newCert); certJson = newCert; }
   storeState(satId, newCert);
   authenticated = true;
+  lastCarRxMs = millis();
   ledState = 2; ledShow();
   logf("AUTHENTICATED as sat_id %ld (car signature verified)%s", (long)satId,
        newCert.length() ? ", new cert stored" : "");
@@ -305,6 +307,7 @@ static void handleLine(String line) {
     else logf("ignoring pre-auth '%s'", a);
     return;
   }
+  lastCarRxMs = millis();               // any car message proves the car software is alive
   linkBurst();                          // car traffic: more is likely to follow
   if (strcmp(a, "ping") == 0) { JsonDocument p; p["a"] = "pong"; sendPayload(p); return; }
   if (strcmp(a, "pong") == 0 || strcmp(a, "ack") == 0) return;
@@ -662,11 +665,14 @@ static void modeOnAuthenticated() {
 }
 
 // Car link gone (or never authenticated). Read from the keeper task too.
+static bool carSilent() {
+  return SAT_CAR_SILENCE_MS && authenticated && millis() - lastCarRxMs > SAT_CAR_SILENCE_MS;
+}
 static bool carLinkLost() {
 #if SAT_MODE_BEACON
-  return !authenticated || discEvent;
+  return !authenticated || discEvent || carSilent();
 #else
-  return !authenticated || disconnected;
+  return !authenticated || disconnected || carSilent();
 #endif
 }
 

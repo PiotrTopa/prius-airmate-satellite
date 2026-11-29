@@ -86,6 +86,9 @@
 #ifndef SAT_LINK_LOSS_ACTION
 #define SAT_LINK_LOSS_ACTION 3
 #endif
+#ifndef SAT_CAR_SILENCE_MS     // car application heartbeat: no car message (the backend pings every 5 s)
+#define SAT_CAR_SILENCE_MS 15000UL  // for this long on a connected link = car software gone -> treated as
+#endif                              // link lost and the link is dropped (0 = radio link only)
 #ifndef SAT_LINK_LOSS_MS       // grace that rides out reconnect blips
 #define SAT_LINK_LOSS_MS 10000UL
 #endif

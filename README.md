@@ -35,6 +35,12 @@ the car (esp1, sat_id 300, on an ESP32-C6).
   PTC fan on for 60 s), and heart-beats the board (`?` every 5 s, every 1.5 s in manual
   mode), see [Watchdogs](#watchdogs).
 
+**Car software heartbeat.** The car backend pings every authenticated BLE satellite every 5 s. If the
+satellite hears nothing from the car for `SAT_CAR_SILENCE_MS` (15 s) on a still-connected radio link
+(backend or prius-bled crashed, BlueZ keeps the connection), it drops the link and the link-loss
+policy runs as for a radio loss. Bench-verified: car software killed → heating off after ~21 s,
+fan 60 s, then off.
+
 ## Hardware and wiring (ESP32-C6 SuperMini)
 
 | SuperMini | Connection |

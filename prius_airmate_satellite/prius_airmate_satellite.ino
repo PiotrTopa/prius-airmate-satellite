@@ -271,6 +271,7 @@ static void linkLossPolicy() {
   static uint32_t lastCarOk = 0;   // boot counts as "lost since"
   static bool wasAuth = false;
   uint32_t now = millis();
+  if (carSilent() && !wantDrop) { logf("car silent for %lu s on a live link: dropping it", (unsigned long)(SAT_CAR_SILENCE_MS / 1000)); dropLink("car software silent"); }
   if (!carLinkLost()) { lastCarOk = now; llFired = false; wasAuth = true; return; }
   if (wasAuth) { wasAuth = false; lls = "ok"; }   // a new gap begins
   if (coolHold && now - coolSince >= SAT_COOLDOWN_MS) { endCooldown("done"); lls = "off"; }
