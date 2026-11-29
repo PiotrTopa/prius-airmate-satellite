@@ -1,0 +1,143 @@
+// prius-airmate-satellite: build-time configuration.
+// Every value can be overridden with -D… (arduino-cli --build-property
+// "compiler.cpp.extra_flags=-DNAME=VALUE").
+#pragma once
+
+// ─── BLE role ────────────────────────────────────────────────────────────────
+// 0 = scanner satellite (default; the car advertises, this board connects, works
+//     with the ignition off), 1 = beacon satellite (this board advertises; the
+//     car connects only while ACC is on or a pairing window is open).
+// See the car repo docs/SATELLITES.md §4 "BLE roles".
+#ifndef SAT_MODE_BEACON
+#define SAT_MODE_BEACON 0
+#endif
+#ifndef SAT_ACTIVE_SCAN        // 1 = active scan (needed only to match the PRIUS name)
+#define SAT_ACTIVE_SCAN 0
+#endif
+
+// ─── pins (ESP32-C6 SuperMini) ──────────────────────────────────────────────
+#ifndef SAT_PIN_UART_RX        // from board TX (P4), via 1 k, 2.2 k to GND
+#define SAT_PIN_UART_RX 4
+#endif
+#ifndef SAT_PIN_UART_TX        // to board RX (P4), via 1 k
+#define SAT_PIN_UART_TX 5
+#endif
+#ifndef SAT_PIN_VIN            // supply divider 100 k / 5.1 k
+#define SAT_PIN_VIN 1
+#endif
+#ifndef SAT_VIN_FACTOR         // V_in = V_pin × factor (calibrated: 24.31 V)
+#define SAT_VIN_FACTOR 20.36f
+#endif
+// Status LED. Off by default: it costs current. -DSAT_LED_PIN=8 -DSAT_LED_RGB=1
+// uses the SuperMini's WS2812 for bench work.
+#ifndef SAT_LED_PIN
+#define SAT_LED_PIN -1
+#endif
+#ifndef SAT_LED_RGB
+#define SAT_LED_RGB 0
+#endif
+#ifndef SAT_LOG                // 1 = log to USB CDC (harmless without a host)
+#define SAT_LOG 1
+#endif
+
+// ─── board UART ─────────────────────────────────────────────────────────────
+#define SAT_BOARD_BAUD 115200
+#ifndef SAT_HEARTBEAT_MS       // `?` at least this often (board health check trips at 30 s)
+#define SAT_HEARTBEAT_MS 5000
+#endif
+#ifndef SAT_BOARD_REPLY_MS     // OK/ERR expected within this time
+#define SAT_BOARD_REPLY_MS 300
+#endif
+#ifndef SAT_BOARD_STALE_MS     // no valid S line for this long → board reported missing
+#define SAT_BOARD_STALE_MS 12000
+#endif
+#ifndef SAT_UART_LISTEN_MS     // light-sleep builds only: stay awake this long after a reply
+#define SAT_UART_LISTEN_MS 40
+#endif
+// Set-point range accepted from the car (°C). Matches the openairmate board
+// firmware range (CFG_SP_MIN_T10 / CFG_SP_MAX_T10); the board re-checks it.
+#ifndef SAT_SP_MIN_C
+#define SAT_SP_MIN_C (-5.0f)
+#endif
+#ifndef SAT_SP_MAX_C
+#define SAT_SP_MAX_C 40.0f
+#endif
+
+// ─── car link loss policy ───────────────────────────────────────────────────
+// What to do when no authenticated car link has existed for SAT_LINK_LOSS_MS
+// (counted from boot too). Fires once per loss; local button presses on the
+// board afterwards are never overridden.
+//   0 = nothing: the board thermostat keeps running at its last set-point
+//       (default; the board enforces its own limits, and its 30 s health check
+//       covers a crashed or unpowered satellite)
+//   1 = send A0 (thermostat off)
+//   2 = send A0 and P0 (thermostat off, USB output off)
+#ifndef SAT_LINK_LOSS_ACTION
+#define SAT_LINK_LOSS_ACTION 0
+#endif
+#ifndef SAT_LINK_LOSS_MS
+#define SAT_LINK_LOSS_MS (30UL * 60UL * 1000UL)
+#endif
+
+// ─── telemetry to the car ───────────────────────────────────────────────────
+#ifndef SAT_STATUS_MS          // periodic status
+#define SAT_STATUS_MS 30000
+#endif
+#ifndef SAT_STATUS_MIN_MS      // on-change status, at most this often
+#define SAT_STATUS_MIN_MS 2000
+#endif
+#ifndef SAT_STATUS_DT10        // temperature change (°C×10) that counts as a change
+#define SAT_STATUS_DT10 3
+#endif
+
+// ─── power ──────────────────────────────────────────────────────────────────
+#ifndef SAT_CPU_MHZ            // 80 = lowest clock the BLE controller runs with
+#define SAT_CPU_MHZ 80
+#endif
+#ifndef SAT_LIGHT_SLEEP        // used only when the core libs have CONFIG_PM_ENABLE (see docs/power.md)
+#define SAT_LIGHT_SLEEP 1
+#endif
+#ifndef SAT_BLE_TX_DBM         // car phone is a few metres away
+#define SAT_BLE_TX_DBM 0
+#endif
+#ifndef SAT_LOOP_MS            // main loop period (FreeRTOS idle = WFI in between)
+#define SAT_LOOP_MS 10
+#endif
+
+// Scanner mode: scan burst / period (car advertises every 10 s with ACC off,
+// 1 s with ACC on). Same values as the verified reference satellite.
+#ifndef SAT_SCAN_MS
+#define SAT_SCAN_MS 5000
+#endif
+#ifndef SAT_SCAN_PERIOD_MS
+#define SAT_SCAN_PERIOD_MS 15000
+#endif
+// After this many empty bursts in a row (20 × 15 s = 5 min) scan once per
+// SAT_SCAN_PERIOD_SLOW_MS instead (car computer off or out of range).
+#ifndef SAT_SCAN_SLOW_AFTER
+#define SAT_SCAN_SLOW_AFTER 20
+#endif
+#ifndef SAT_SCAN_PERIOD_SLOW_MS
+#define SAT_SCAN_PERIOD_SLOW_MS 60000
+#endif
+// Connection interval once authenticated (units of 1.25 ms). Setup and the
+// auth handshake run at 30–50 ms; afterwards the link drops to 400–500 ms.
+// Supervision timeout in units of 10 ms (must exceed 2 × max interval).
+#ifndef SAT_CONN_MIN
+#define SAT_CONN_MIN 320
+#endif
+#ifndef SAT_CONN_MAX
+#define SAT_CONN_MAX 400
+#endif
+#ifndef SAT_CONN_TIMEOUT
+#define SAT_CONN_TIMEOUT 600
+#endif
+// Beacon mode: advertising interval (units of 0.625 ms), 1 s as the reference.
+#ifndef SAT_ADV_MIN
+#define SAT_ADV_MIN 1600
+#endif
+#ifndef SAT_ADV_MAX
+#define SAT_ADV_MAX 1760
+#endif
+
+#define FW_VER "airmate-sat-0.1"

@@ -1,0 +1,12 @@
+# Secrets: the generated header holds the satellite's Ed25519 private key,
+# blobs hold it too. Never commit them.
+prius_airmate_satellite/provision.h
+provision.h
+blob*.json
+*.blob.json
+*.key
+*.pem
+# build output
+build*/
+prius_airmate_satellite/build/
+__pycache__/
