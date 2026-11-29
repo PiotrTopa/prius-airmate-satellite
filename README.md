@@ -24,14 +24,16 @@ the car (esp1, sat_id 300, on an ESP32-C6).
   pinned by its fixed address, and the satellite has its own key and certificate from
   `prius-satkey`.
 - Reports heater telemetry: temperature, set-point, thermostat on/off, heater duty, PTC fan,
-  USB output, board mode, error bits and input voltage.
-- Takes three commands from the car: set-point, thermostat on/off, and USB output on/off.
-  The board's purifier output P5 feeds a 24→5 V buck that powers a USB socket.
-- Sends a heartbeat (`?`) to the board every 5 s, so the board's 30 s ESP health check
-  stays satisfied.
-- Never takes manual control of the board. It only uses the supervisor commands
-  `T`/`A`/`L`/`P`/`?`, never `H`/`F`/`D`/`B`, so the board's thermostat and safety limits
-  always stay in charge.
+  USB output, board mode, error bits, button presses and input voltage.
+- Makes every board function reachable from the car: thermostat (auto mode) with set-point,
+  USB output (the board's purifier output P5 feeds a 24→5 V buck that powers a USB socket),
+  manual heater duty and PTC fan, display text and brightness.
+- Normally leaves the board's own thermostat in charge (`T`/`A`/`L`/`P`/`?`). Manual
+  control (`H`/`F`/`D`) is used only on a car request and only while the car link holds; the
+  board's safety limits apply in every mode.
+- Stops heating when the car link is gone (default: 10 s grace, then heater off and the
+  PTC fan on for 60 s), and heart-beats the board (`?` every 5 s, every 1.5 s in manual
+  mode), see [Watchdogs](#watchdogs).
 
 ## Hardware and wiring (ESP32-C6 SuperMini)
 
@@ -54,6 +56,9 @@ arduino-cli lib install NimBLE-Arduino@2.5.2 Crypto@0.4.0 ArduinoJson@7.4.3   # 
 arduino-cli compile --fqbn esp32:esp32:esp32c6:CDCOnBoot=cdc prius_airmate_satellite
 ```
 
+Host test of the parser and command mapping:
+`g++ -std=c++17 -I ~/Arduino/libraries/ArduinoJson/src tests/host_test.cpp -o /tmp/t && /tmp/t`.
+
 Without a `provision.h` the build uses `provision.example.h`, whose keys are all zero. The
 firmware runs, but the car refuses it.
 
@@ -62,17 +67,25 @@ Build options are `-D` flags passed with
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `SAT_LINK_LOSS_ACTION` | `0` | with no car link for `SAT_LINK_LOSS_MS`: 0 = leave the board thermostat running at its last set-point; 1 = send `A0` (thermostat off); 2 = send `A0` + `P0` (also USB off) |
-| `SAT_LINK_LOSS_MS` | 30 min | how long without an authenticated car link (also counted from boot) before the action fires; it fires once per loss |
+| `SAT_LINK_LOSS_ACTION` | `3` | with no car link for `SAT_LINK_LOSS_MS`: 3 = cooldown (stop heating, PTC fan on for `SAT_COOLDOWN_MS`, then thermostat mode with the thermostat off); 0 = leave the board thermostat running at its last set-point; 1 = send `A0` (thermostat off); 2 = send `A0` + `P0` (also USB off) |
+| `SAT_LINK_LOSS_MS` | 10 s | grace without an authenticated car link (also counted from boot) before the action fires; rides out reconnect blips; fires once per loss |
+| `SAT_COOLDOWN_MS` | 60 s | fan run time of the cooldown |
 | `SAT_MODE_BEACON` | `0` | 1 = beacon satellite: this board advertises and the car connects only while ACC is on. See the car repo's SATELLITES.md §4 |
 | `SAT_HEARTBEAT_MS` | 5000 | the longest gap between commands to the board |
+| `SAT_MANUAL_HEARTBEAT_MS` | 1500 | the same in manual mode (board heater watchdog: 3 s) |
+| `SAT_WDT_MS` | 30000 | satellite task watchdog timeout |
 | `SAT_LED_PIN` / `SAT_LED_RGB` | -1 / 0 | `8` / `1` uses the SuperMini's WS2812 (bench only; costs current) |
 | `SAT_LOG` | 1 | log to USB CDC at 115200 |
 | `SAT_BLE_TX_DBM` | 0 | BLE transmit power |
 
-The default link-loss action is to do nothing, on purpose. The board limits itself (60 °C
-over-temperature latch, NTC fault latch, set-point range −5..40 °C), and if the ESP crashes
-or loses power, the board's 30 s health check switches heater, thermostat and USB off.
+The default link-loss action is the cooldown: 10 s after the car link drops (or 10 s after
+boot without a car link) the satellite sends `A0` (thermostat off), then `H0` and `F1`
+(manual mode: heater 0, PTC fan on), keeps the 1.5 s heartbeat, and after 60 s sends `F0`
+and `L` (back to the board's thermostat mode, thermostat off). The USB output is left
+alone. If the car comes back during the cooldown, the satellite sends `F0` and `L` before
+handling the car's first command; the thermostat stays off until the car (or the power
+button) switches it on. If the link drops while the car holds the board in manual mode,
+the cooldown starts at once, without the grace.
 
 ## Provisioning and enrolment
 
@@ -106,13 +119,14 @@ own public BLE address, which the car uses to frame TX lines.
 
 Every payload travels inside the car's normal envelope `{"id":<sat_id>,"d":{...}}`.
 
-**Satellite → car**: `status` is sent after auth, after every command, on any change (at
-most every 2 s; a temperature change counts at 0.3 °C or more) and every 30 s:
+**Satellite → car**: `status` is sent after auth, after every command, about 0.3 s after a
+button press, on any change (at most every 2 s; a temperature change counts at 0.3 °C or
+more) and every 30 s:
 
 ```json
-{"a":"status","ver":"airmate-sat-0.1","up":1234,"board":true,
- "t":21.4,"sp":21.5,"th":true,"h":100,"fan":true,"usb":true,"mode":"L","err":0,"age":0,
- "bfw":"airmate fw 1.0","vin":24.3,"llp":0}
+{"a":"status","ver":"airmate-sat-0.2","up":1234,"board":true,
+ "t":21.4,"sp":21.5,"th":true,"h":100,"fan":true,"usb":true,"mode":"L","op":"auto","err":0,"age":0,
+ "man":false,"btn":0,"bfw":"airmate fw 1.0","vin":24.3,"llp":3,"lls":"ok"}
 ```
 
 | Key | Meaning | Board field |
@@ -123,36 +137,67 @@ most every 2 s; a temperature change counts at 0.3 °C or more) and every 30 s:
 | `h` | heater duty actually applied, % | `h` |
 | `fan` | PTC fan on | `f` |
 | `usb` | purifier / USB output on | `p` |
-| `mode` | `L` board thermostat, `R` manual | `m` |
-| `err` | error bits (decoded in openairmate's protocol docs; 0x40 = ESP lost) | `e` |
+| `mode` | raw board mode: `L` board thermostat, `R` manual | `m` |
+| `op` | `manual` (board mode `R`), else `auto` (thermostat on) or `off` | `m`, `a` |
+| `err` | error bits (decoded in openairmate's protocol docs; 0x10 = manual heater watchdog, 0x40 = ESP lost) | `e` |
 | `age` | seconds since that status line | |
+| `man` | the satellite holds the board in manual mode for the car | |
+| `btn` | buttons pressed since the previous status: 1 power, 2 purifier, 4 up, 8 down | `K…`, `k` |
 | `bfw` | board firmware banner (once seen) | `I …` |
 | `vin` | supply voltage at GPIO1, V | |
 | `llp` | the compiled `SAT_LINK_LOSS_ACTION` | |
+| `lls` | outcome of the latest car link gap: `ok` (no action), `cooldown` (cooldown started, cut short by the car's return), `off` (action completed, heating off) | |
+| `rst` | reset reason of the satellite (`power`, `wdt`, `panic`, `brownout`, `sw`, `ext`, …); first status of each session only | |
 
-The telemetry keys are left out until the first valid status line has arrived.
+The board telemetry keys (`t` … `age`) are left out until the first valid status line has
+arrived.
 
 **Car → satellite**:
 
 | Payload | Board commands | Notes |
 |---|---|---|
-| `{"a":"set","sp":21.5}` | `T215` | °C, −5.0..40.0, rounded to 0.1 |
-| `{"a":"set","th":true}` | `A1` / `A0` | thermostat on/off |
-| `{"a":"set","usb":true}` | `P1` / `P0` | USB socket power |
-| `{"a":"set","sp":21.5,"th":true,"usb":false}` | `T215`, `A1`, `P0` | sent in this order; nothing is sent if any field is invalid |
-| `{"a":"local"}` | `L` | leave manual mode (only matters if something else put the board in `R`) |
+| `{"a":"auto","sp":21.5}` | `L`, `T215`, `A1` | auto mode: leave manual mode, set-point (optional), thermostat on |
+| `{"a":"set","sp":21.5,"th":true,"usb":false}` | `T215`, `A1`, `P0` | any subset; sp °C −5.0..40.0 rounded to 0.1; never changes the mode |
+| `{"a":"local"}` | `L` | leave manual mode; thermostat on/off is kept |
+| `{"a":"manual","heat":50,"fan":true}` | `H50`, `F1` | either key; heat 0..100 %. Entering manual mode resets the board's heater and fan requests to 0 |
+| `{"a":"display","text":"HI","bright":3}` | `B3`, `DHI` | either key; text up to 4 glyphs (`.` adds a decimal point and does not count), `"auto"` → `DA`; brightness 1..8 |
 | `{"a":"status"}` | `?` | fresh status now |
 | `{"a":"ping"}` | | answered with `pong` |
 
-Each command is answered, once the board has replied to every part of it, with a fresh
-`status` followed by `{"a":"ack","cmd":"set","ok":true}`. On failure the ack is
+Every command ends with `?`. Once the board has answered every part, the satellite sends a
+fresh `status` and then `{"a":"ack","cmd":"set","ok":true}`. On failure the ack is
 `{"a":"ack","cmd":"set","ok":false,"err":"sp out of range"}`; the possible errors are
-`board ERR`, `board timeout`, `busy`, validation messages and `unknown command`.
+`board ERR`, `board timeout`, `busy`, validation messages (nothing is sent then) and
+`unknown command`.
 
-The car can already send these today with the REST command
-`satellite_send {"device_id":<sat_id>,"payload":{"a":"set","th":true}}`. To show the
+Manual mode (`manual`, or `display` with custom text):
+- The board's thermostat stops regulating; the car owns heater and fan (`op` `manual`,
+  `man` true). Custom display text is shown only in manual mode, so it also stops the
+  thermostat. `auto` or `local` hands control back.
+- The satellite keeps the board's 3 s heater watchdog satisfied by re-sending the heater
+  request (or `?`) every 1.5 s.
+- If the car link is lost, the satellite starts the link-loss cooldown at once (heater 0,
+  fan on; with `SAT_LINK_LOSS_ACTION` 0..2 it sends `L`): manual heat never outlives the
+  link. If the board leaves manual mode by itself (10 s without commands, health check),
+  `man` turns false. A board found in manual mode that the car did not ask for (for example
+  after a satellite reset) gets `L`.
+- `display` with only `bright` and/or `"text":"auto"` outside manual mode is sent as
+  `B…`/`DA` followed by `L`: the board keeps the brightness and its thermostat.
+
+The car can send these today with the REST command
+`satellite_send {"device_id":<sat_id>,"payload":{"a":"auto","sp":21.5}}`. To show the
 telemetry, the car side needs changes, listed in
 [docs/car-integration.md](docs/car-integration.md).
+
+## Watchdogs
+
+| Layer | Trips after | Effect |
+|---|---|---|
+| Board manual heater watchdog | 3 s without `?`/`P`/manual command in manual mode | heater request 0, `err` 0x10; after 10 s back to the thermostat, thermostat **off** |
+| Board ESP health check | 30 s without any valid command | thermostat, heater and USB off, fan after-run, `err` 0x40, display `ESP`; thermostat stays off when the ESP returns |
+| Satellite task watchdog | 30 s without progress of the main loop or the keeper task | ESP reset; the next session's first status carries `rst:"wdt"` |
+| Satellite keeper task | main loop stalled (BLE scan / connect / slow writes) | sends `H0` if the car link was lost in manual mode; heart-beats the board only while the loop showed progress within 25 s, so a hung loop is not masked and the board's 30 s health check takes over |
+| Car link loss | 10 s (`SAT_LINK_LOSS_MS`, also from boot); at once in manual mode | `SAT_LINK_LOSS_ACTION` 3 (default): `A0`, heater 0 + fan on for 60 s, then `F0`, `L`; `lls` reports it |
 
 ## Power
 
@@ -168,10 +213,12 @@ The current budget, estimates for a light-sleep build, and the LDO choice are in
 prius_airmate_satellite/
   prius_airmate_satellite.ino   app: telemetry, commands, link-loss policy, power setup
   config.h                      pins, ids, timings, policies
-  airmate.h                     board UART client (status parser, command queue, heartbeat)
+  airmate.h                     board UART client (command queue, heartbeat, keeper task)
+  protocol.h                    pure logic: status line parser, car command → board commands
   ble_link.h                    BLE link + Ed25519 auth (from the car repo's reference satellite)
   provision.example.h           placeholder keys (the real provision.h is git-ignored)
 tools/blob2header.py            prius-satkey blob → provision.h (from the reference satellite)
+tests/host_test.cpp             host test of protocol.h (g++, ArduinoJson headers)
 docs/power.md                   current budget, LDO
 docs/car-integration.md         car-side changes needed to show/control the heater
 ```

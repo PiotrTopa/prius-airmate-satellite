@@ -11,12 +11,15 @@ yet. The references are to its `docs/SATELLITES.md` and its code as of commit `f
   pairing window, the bond, the certificate, and online/offline in `satellites.nodes[<id>]`.
   The satellite follows the reference satellite's protocol byte for byte (SATELLITES.md §3, §4).
 - **`fw_version`.** The registry takes it from the `ver` key of any authenticated payload
-  (`airmate-sat-0.1`).
+  (`airmate-sat-0.2`).
 - **Commands.** `satellite_send` accepts ids 300–499 and passes any payload through:
   ```sh
   # REST command (api/commands.py)
   satellite_send {"device_id": 301, "payload": {"a": "set", "sp": 21.5, "th": true}}
   satellite_send {"device_id": 301, "payload": {"a": "set", "usb": false}}
+  satellite_send {"device_id": 301, "payload": {"a": "auto", "sp": 21.5}}
+  satellite_send {"device_id": 301, "payload": {"a": "manual", "heat": 40, "fan": true}}
+  satellite_send {"device_id": 301, "payload": {"a": "display", "text": "HI", "bright": 3}}
   satellite_send {"device_id": 301, "payload": {"a": "status"}}
   ```
   BLE jobs wait for an authenticated link (`requires_online`, 20 s ready timeout).
@@ -45,7 +48,8 @@ Add a generic, transport-agnostic telemetry slot rather than an airmate-specific
        def on_payload(d: dict):
            if d.get("a") == "status":
                keep = {k: d[k] for k in ("board", "t", "sp", "th", "h", "fan", "usb",
-                                         "mode", "err", "age", "bfw", "vin", "llp") if k in d}
+                                         "mode", "op", "err", "age", "man", "btn", "bfw",
+                                         "vin", "llp", "lls", "rst") if k in d}
                return [UpdateSatelliteNodeAction(sat_id, telemetry=keep,
                                                  source=ActionSource.GATEWAY)]
            if d.get("a") == "ack" and not d.get("ok", True):
@@ -65,11 +69,23 @@ Telemetry should not be overloaded into it.
 
 ### Change 2: typed commands (optional, nicer than raw `satellite_send`)
 
-A command in `api/commands.py`, for example
-`airmate_set {"sat_id"?: int, "sp"?: number, "th"?: bool, "usb"?: bool}`. It validates the
-same ranges as the firmware (sp −5.0..40.0 °C, at least one field), and builds
+Commands in `api/commands.py`, for example
+`airmate_set {"sat_id"?: int, "sp"?: number, "th"?: bool, "usb"?: bool}`, plus thin
+wrappers for `auto`, `local`, `manual` and `display` (payloads in the README). They validate
+the same ranges as the firmware (sp −5.0..40.0 °C, heat 0..100, bright 1..8, at least one
+field) and build
 `EnqueueSatelliteCommandAction(sat_id, {"a":"set", ...}, priority=30, name="airmate")`.
 The firmware validates again and nacks bad requests.
+
+Notes for the backend:
+- `btn` is a per-status event mask (1 power, 2 purifier, 4 up, 8 down), not a state. A
+  status with `btn != 0` should be turned into events, not just stored.
+- `rst` is sent only in the first status of each session; latch it if it should be shown.
+- Manual mode (`op == "manual"`, `man == true`) ends by itself when the link drops (the
+  satellite starts its cooldown), so the car has to re-send `manual` after a reconnect if it
+  still wants it.
+- A status can exceed one BLE notification (244 bytes at MTU 247); the satellite splits it
+  and the car reassembles lines at `\n` as today.
 
 ### Change 3: UI
 
@@ -100,7 +116,9 @@ as an alternative to finding the nodes by `caps`.
   bit 0x40 while it is lost). The car sees this as `th:false`, and a user or rule has to
   switch it on again. The satellite deliberately does not restore it by itself.
 - **Link-loss policy.** It is set in the firmware at compile time (`SAT_LINK_LOSS_ACTION`,
-  reported as `llp`). The default is 0, which keeps the board thermostat running.
+  reported as `llp`, outcome as `lls`). The default is 3: 10 s after the link drops the
+  heating stops and the PTC fan runs for 60 s, and the thermostat stays **off** afterwards.
+  After a reconnect the car (or a user) has to switch it on again (`auto`).
 - **Shared TX notifications** (SATELLITES.md §9, open gap). With esp1 (300) and this satellite
   connected at the same time, each can read the other's car→satellite lines. That is
   harmless for heater commands, but it is the first real case of two BLE satellites on the

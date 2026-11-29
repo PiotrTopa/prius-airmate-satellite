@@ -45,6 +45,12 @@
 #ifndef SAT_HEARTBEAT_MS       // `?` at least this often (board health check trips at 30 s)
 #define SAT_HEARTBEAT_MS 5000
 #endif
+#ifndef SAT_MANUAL_HEARTBEAT_MS  // in manual mode (board heater watchdog trips at 3 s)
+#define SAT_MANUAL_HEARTBEAT_MS 1500
+#endif
+#ifndef SAT_MANUAL_RECHECK_MS  // board in manual mode without a car request → `L`, at most this often
+#define SAT_MANUAL_RECHECK_MS 2000
+#endif
 #ifndef SAT_BOARD_REPLY_MS     // OK/ERR expected within this time
 #define SAT_BOARD_REPLY_MS 300
 #endif
@@ -66,17 +72,39 @@
 // ─── car link loss policy ───────────────────────────────────────────────────
 // What to do when no authenticated car link has existed for SAT_LINK_LOSS_MS
 // (counted from boot too). Fires once per loss; local button presses on the
-// board afterwards are never overridden.
+// board afterwards are never overridden. The USB output is left alone except
+// by action 2.
 //   0 = nothing: the board thermostat keeps running at its last set-point
-//       (default; the board enforces its own limits, and its 30 s health check
-//       covers a crashed or unpowered satellite)
 //   1 = send A0 (thermostat off)
 //   2 = send A0 and P0 (thermostat off, USB output off)
+//   3 = cooldown (default): A0, then manual mode with heater 0 and the PTC fan
+//       on (H0, F1) for SAT_COOLDOWN_MS, then F0 and L (board thermostat mode,
+//       thermostat off). A car link during the cooldown aborts it (F0, L).
+//       A car link lost while the car held the board in manual mode starts the
+//       cooldown at once.
+// With 0..2, a car link lost in manual mode is answered with L at once.
 #ifndef SAT_LINK_LOSS_ACTION
-#define SAT_LINK_LOSS_ACTION 0
+#define SAT_LINK_LOSS_ACTION 3
 #endif
-#ifndef SAT_LINK_LOSS_MS
-#define SAT_LINK_LOSS_MS (30UL * 60UL * 1000UL)
+#ifndef SAT_LINK_LOSS_MS       // grace that rides out reconnect blips
+#define SAT_LINK_LOSS_MS 10000UL
+#endif
+#ifndef SAT_COOLDOWN_MS
+#define SAT_COOLDOWN_MS 60000UL
+#endif
+
+// ─── satellite watchdog ─────────────────────────────────────────────────────
+// Task watchdog (reset) on the main loop and keeper tasks; above the longest
+// legitimate block (scan burst 5 s, connect sequence up to ~20 s, fed between
+// its steps).
+#ifndef SAT_WDT_MS
+#define SAT_WDT_MS 30000
+#endif
+// The keeper heart-beats the board for a stalled loop only while the loop has
+// shown progress within this time; after that the board's 30 s health check
+// takes over.
+#ifndef SAT_LOOP_ALIVE_MS
+#define SAT_LOOP_ALIVE_MS 25000
 #endif
 
 // ─── telemetry to the car ───────────────────────────────────────────────────
@@ -140,4 +168,4 @@
 #define SAT_ADV_MAX 1760
 #endif
 
-#define FW_VER "airmate-sat-0.1"
+#define FW_VER "airmate-sat-0.2"

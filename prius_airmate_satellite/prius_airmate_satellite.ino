@@ -18,44 +18,115 @@
 #include "provision.example.h"
 #endif
 
+#include "protocol.h"
 #include "ble_link.h"
 #include "airmate.h"
+#include <esp_task_wdt.h>
 
 #if CONFIG_PM_ENABLE
 #include <esp_pm.h>
 #endif
 
+// ─── manual mode state ──────────────────────────────────────────────────────
+// manualHold (airmate.h): the satellite keeps the board in manual mode for the
+// car. It is set when a manual command is queued and cleared by `local`/`auto`,
+// by a lost car link (→ cooldown or `L` at once) and when the board is seen to have left
+// manual mode by itself (its 10 s comm watchdog or 30 s health check).
+static int manHeat = 0;                  // current manual heater request, %
+static bool manualAcked = false;         // the last manual-entering group has completed
+static uint32_t manualAckAt = 0;
+static uint32_t lastLocalAt = 0;         // last `L` queued by the satellite itself
+
+static void leaveManual(const char* why, bool flush = false) {
+  if (flush) boardFlush();        // car commands still queued must not run after this
+  manualHold = false;
+  manualAcked = false;
+  lastLocalAt = millis();
+  logf("leaving manual mode: %s", why);
+  boardEnqueueFront("L");
+}
+
+// ─── link-loss cooldown (SAT_LINK_LOSS_ACTION 3) ─────────────────────────────
+// lls (status): outcome of the latest car link gap: "ok" (no action), "cooldown"
+// (cooldown started, interrupted by the car's return), "off" (action completed).
+static const char* lls = "ok";
+static bool llFired = false;
+static uint32_t coolSince = 0;
+
+static void startCooldown(const char* why) {
+  llFired = true;
+  manualHold = false;
+  manualAcked = false;
+  coolHold = true;
+  coolSince = millis();
+  lls = "cooldown";
+  boardFlush();                   // car commands still queued must not run after this
+  logf("cooldown (%s): A0, H0, F1 for %lu s", why, (unsigned long)(SAT_COOLDOWN_MS / 1000));
+  boardEnqueueFront("F1");        // front, in reverse: A0, H0, F1 go out next
+  boardEnqueueFront("H0");
+  boardEnqueueFront("A0");
+}
+
+static void endCooldown(const char* why) {
+  if (!coolHold) return;
+  coolHold = false;
+  lastLocalAt = millis();
+  logf("cooldown %s: F0, L", why);
+  boardEnqueue("F0");
+  boardEnqueue("L");
+}
+
+// Heartbeat command (airmate.h). In manual mode it re-sends the heater request
+// (restores it if the board's 3 s watchdog ever zeroed it during a stall);
+// otherwise a plain `?`.
+static void appHeartbeatCmd(char* out, size_t n) {
+  if (manualHold && !carLinkLost() && bs.m == 'R' && manHeat > 0) snprintf(out, n, "H%d", manHeat);
+  else strlcpy(out, "?", n);
+}
+
 // ─── car requests waiting for the board ────────────────────────────────────
 static const char* groupCmd[NGROUP];
+static bool groupManual[NGROUP];
 
 static void appGroupDone(int group, bool ok, const char* err) {
   const char* cmd = groupCmd[group] ? groupCmd[group] : "?";
   groupCmd[group] = nullptr;
-  if (!authenticated) return;   // link went away meanwhile: the next status tells the truth
+  if (groupManual[group]) { groupManual[group] = false; manualAcked = true; manualAckAt = millis(); }
+  if (carLinkLost()) return;    // link went away meanwhile: the next status tells the truth
   sendStatus();                 // the group ends with `?`, so the status is fresh
   sendAck(cmd, ok, err);
 }
 
 // Queue `cmds` (the last one should be "?") as one group acked as `name`.
-static bool queueGroup(const char* name, const char* const* cmds, uint8_t n) {
+static bool queueGroup(const char* name, const char (*cmds)[12], uint8_t n, bool manual) {
   if (queueFree() < n) return false;
   int g = groupOpen();
   if (g < 0) return false;
   groupCmd[g] = name;
+  groupManual[g] = manual;
   groups[g].remaining = 1;      // guard: no completion while enqueuing
   for (uint8_t i = 0; i < n; i++) boardEnqueue(cmds[i], g);
   groupMemberDone(g, true, nullptr);
   return true;
 }
 
-// Bool field: JSON true/false or 0/1. Returns -1 when absent, -2 when invalid.
-static int boolField(JsonObject d, const char* key) {
-  JsonVariant v = d[key];
-  if (v.isNull()) return -1;
-  if (v.is<bool>()) return v.as<bool>() ? 1 : 0;
-  if (v.is<int>() && (v.as<int>() == 0 || v.as<int>() == 1)) return v.as<int>();
-  return -2;
+// ─── reset reason ───────────────────────────────────────────────────────────
+static const char* resetReason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:  return "power";
+    case ESP_RST_EXT:      return "ext";
+    case ESP_RST_SW:       return "sw";
+    case ESP_RST_PANIC:    return "panic";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:      return "wdt";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_DEEPSLEEP:return "sleep";
+    default:               return "other";
+  }
 }
+
+static bool rstPending = false;
 
 // ─── hooks for ble_link.h ───────────────────────────────────────────────────
 static void appFillStatus(JsonDocument& p) {
@@ -69,62 +140,61 @@ static void appFillStatus(JsonDocument& p) {
     p["fan"] = bs.f != 0;
     p["usb"] = bs.p != 0;
     p["mode"] = String(bs.m);
+    p["op"] = opMode(bs);
     p["err"] = bs.e;
     p["age"] = (millis() - bs.at) / 1000;
   }
+  p["man"] = (bool)manualHold;
+  p["btn"] = (int)btnEvents;
+  btnEvents = 0;
+  btnAt = 0;
   if (boardFw[0]) p["bfw"] = boardFw;
   p["vin"] = roundf(readVin() * 10) / 10.0f;
   p["llp"] = SAT_LINK_LOSS_ACTION;
+  p["lls"] = lls;
+  if (rstPending) { p["rst"] = resetReason(); rstPending = false; }   // first status of each session
 }
 
 static bool appHandleCommand(const char* a, JsonObject d) {
-  if (!strcmp(a, "status")) {
-    static const char* const c[] = {"?"};
-    if (!queueGroup("status", c, 1)) sendAck(a, false, "busy");
-    return true;
+  CmdPlan plan;
+  const char* err;
+  PlanResult r = planCommand(a, d, manualHold, plan, &err);
+  if (r == PLAN_UNKNOWN) return false;
+  if (r == PLAN_ERR) { sendAck(a, false, err); return true; }
+  const char* name = !strcmp(a, "status") ? "status" : !strcmp(a, "local") ? "local" : !strcmp(a, "auto") ? "auto" :
+                     !strcmp(a, "set") ? "set" : !strcmp(a, "manual") ? "manual" : "display";
+  if (!queueGroup(name, plan.cmd, plan.n, plan.manual > 0)) { sendAck(a, false, "busy"); return true; }
+  if (plan.manual > 0) {
+    manualHold = true;
+    manualAcked = false;
+    if (plan.heat >= 0) manHeat = plan.heat;
+  } else if (plan.manual < 0) {
+    manualHold = false;
+    manualAcked = false;
+    lastLocalAt = millis();
   }
-  if (!strcmp(a, "local")) {    // hand control back to the board thermostat (L)
-    static const char* const c[] = {"L", "?"};
-    if (!queueGroup("local", c, 2)) sendAck(a, false, "busy");
-    return true;
-  }
-  if (!strcmp(a, "set")) {
-    // Validate everything first; nothing is sent unless the whole request is valid.
-    char tcmd[12] = "", acmd[12] = "", pcmd[12] = "";
-    JsonVariant sp = d["sp"];
-    if (!sp.isNull()) {
-      if (!sp.is<float>()) { sendAck(a, false, "sp must be a number"); return true; }
-      float c = sp.as<float>();
-      if (!(c >= SAT_SP_MIN_C && c <= SAT_SP_MAX_C)) { sendAck(a, false, "sp out of range"); return true; }
-      snprintf(tcmd, sizeof tcmd, "T%d", (int)lroundf(c * 10));
-    }
-    int th = boolField(d, "th"), usb = boolField(d, "usb");
-    if (th == -2 || usb == -2) { sendAck(a, false, "th/usb must be bool"); return true; }
-    if (th >= 0) snprintf(acmd, sizeof acmd, "A%d", th);
-    if (usb >= 0) snprintf(pcmd, sizeof pcmd, "P%d", usb);
-    const char* cmds[4];
-    uint8_t n = 0;
-    if (tcmd[0]) cmds[n++] = tcmd;   // set-point before switching the thermostat on
-    if (acmd[0]) cmds[n++] = acmd;
-    if (pcmd[0]) cmds[n++] = pcmd;
-    if (!n) { sendAck(a, false, "nothing to set (sp, th, usb)"); return true; }
-    cmds[n++] = "?";
-    logf("car set:%s%s%s%s%s%s", tcmd[0] ? " " : "", tcmd, acmd[0] ? " " : "", acmd, pcmd[0] ? " " : "", pcmd);
-    if (!queueGroup("set", cmds, n)) sendAck(a, false, "busy");
-    return true;
-  }
-  return false;
+  char logline[64] = "";
+  for (uint8_t i = 0; i + 1 < plan.n; i++) { strlcat(logline, " ", sizeof logline); strlcat(logline, plan.cmd[i], sizeof logline); }
+  logf("car %s:%s", name, logline);
+  return true;
 }
 
-static void appOnAuthenticated() {}
+// Runs before any car command of the new session is handled, so the cooldown's
+// F0 / L are queued ahead of the car's commands.
+static void appOnAuthenticated() {
+  rstPending = true;
+  endCooldown("aborted, car link back");
+}
 
 // ─── telemetry on change ────────────────────────────────────────────────────
 static void statusOnChange() {
-  static bool lastFresh = false;
+  static bool lastFresh = false, lastMan = false;
   static BoardStatus last;
-  if (!authenticated) { lastFresh = false; last.valid = false; return; }
+  if (!authenticated) { lastFresh = false; last.valid = false; btnEvents = 0; btnAt = 0; return; }
+  // Button press: report it once the board's next S line (250 ms) carries the effect.
+  if (btnAt && millis() - btnAt >= 300) { sendStatus(); lastFresh = boardFresh(); last = bs; lastMan = manualHold; return; }
   bool fresh = boardFresh();
-  bool changed = fresh != lastFresh;
+  bool changed = fresh != lastFresh || manualHold != lastMan;
   if (bs.valid && fresh) {
     changed |= !last.valid || bs.h != last.h || bs.f != last.f || bs.p != last.p || bs.s10 != last.s10 ||
                bs.a != last.a || bs.m != last.m || bs.e != last.e || abs(bs.t10 - last.t10) >= SAT_STATUS_DT10;
@@ -132,19 +202,58 @@ static void statusOnChange() {
   if (!changed || millis() - lastStatus < SAT_STATUS_MIN_MS) return;
   sendStatus();
   lastFresh = fresh;
+  lastMan = manualHold;
   last = bs;
+}
+
+// ─── manual mode supervision ────────────────────────────────────────────────
+static void manualSupervise() {
+  uint32_t now = millis();
+  // Manual heat must never outlive the car link.
+  if (manualHold && carLinkLost()) {
+    if (SAT_LINK_LOSS_ACTION >= 3) startCooldown("car link lost in manual mode");
+    else leaveManual("car link lost", true);
+    return;
+  }
+  if (!boardFresh()) return;
+  // The board left manual mode by itself (comm watchdog / health check).
+  if (manualHold && manualAcked && bs.m == 'L' && (int32_t)(bs.at - manualAckAt) > 300) {
+    manualHold = false;
+    manualAcked = false;
+    logf("board left manual mode by itself (e=%lx)", (unsigned long)bs.e);
+  }
+  // Board in manual mode without a car request (e.g. after a satellite reset).
+  if (!manualHold && !coolHold && bs.m == 'R' && !inFlight && !qLen && now - lastLocalAt >= SAT_MANUAL_RECHECK_MS) leaveManual("board in manual mode, not requested");
 }
 
 // ─── car link loss policy ───────────────────────────────────────────────────
 static void linkLossPolicy() {
   static uint32_t lastCarOk = 0;   // boot counts as "lost since"
-  static bool fired = false;
-  if (authenticated) { lastCarOk = millis(); fired = false; return; }
-  if (SAT_LINK_LOSS_ACTION == 0 || fired || millis() - lastCarOk < SAT_LINK_LOSS_MS) return;
-  fired = true;
+  static bool wasAuth = false;
+  uint32_t now = millis();
+  if (!carLinkLost()) { lastCarOk = now; llFired = false; wasAuth = true; return; }
+  if (wasAuth) { wasAuth = false; lls = "ok"; }   // a new gap begins
+  if (coolHold && now - coolSince >= SAT_COOLDOWN_MS) { endCooldown("done"); lls = "off"; }
+  if (SAT_LINK_LOSS_ACTION == 0 || llFired || now - lastCarOk < SAT_LINK_LOSS_MS) return;
   logf("no car link for %lu s: link-loss action %d", (unsigned long)(SAT_LINK_LOSS_MS / 1000), SAT_LINK_LOSS_ACTION);
+  if (SAT_LINK_LOSS_ACTION >= 3) { startCooldown("car link lost"); return; }
+  llFired = true;
+  lls = "off";
   boardEnqueue("A0");
-  if (SAT_LINK_LOSS_ACTION >= 2) boardEnqueue("P0");
+  if (SAT_LINK_LOSS_ACTION == 2) boardEnqueue("P0");
+}
+
+// ─── task watchdog ──────────────────────────────────────────────────────────
+static void watchdogSetup() {
+  esp_task_wdt_config_t cfg = {};
+  cfg.timeout_ms = SAT_WDT_MS;
+  cfg.idle_core_mask = 0;
+  cfg.trigger_panic = true;        // panic → reset
+  esp_err_t err = esp_task_wdt_reconfigure(&cfg);
+  if (err == ESP_ERR_INVALID_STATE) err = esp_task_wdt_init(&cfg);
+  esp_err_t add = esp_task_wdt_add(nullptr);   // the loop task (setup() runs in it)
+  logf("task watchdog %lu s: %s / %s, last reset: %s", (unsigned long)(SAT_WDT_MS / 1000), esp_err_to_name(err),
+       esp_err_to_name(add), resetReason());
 }
 
 // ─── power ──────────────────────────────────────────────────────────────────
@@ -172,6 +281,8 @@ void setup() {
   while (!Serial && millis() - t0 < 1500) delay(10);
 #endif
   logf("prius airmate satellite %s, mode %s", FW_VER, SAT_MODE_BEACON ? "B (beacon)" : "A (scanner)");
+  watchdogSetup();
+  satAlive();
   powerSetup();
   boardBegin();
   boardEnqueue("?");            // first contact arms the board's 30 s health check
@@ -183,7 +294,9 @@ void loop() {
   boardPoll();
   modeLoop();
   boardPoll();
+  linkLossPolicy();               // before manualSupervise: it marks the start of a gap
+  manualSupervise();
   statusOnChange();
-  linkLossPolicy();
+  satAlive();
   delay(SAT_LOOP_MS);
 }

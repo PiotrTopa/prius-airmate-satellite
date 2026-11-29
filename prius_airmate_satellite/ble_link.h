@@ -29,6 +29,7 @@
 #include <mbedtls/base64.h>
 #include <esp_random.h>
 #include <freertos/stream_buffer.h>
+#include <esp_task_wdt.h>
 
 // ─── application hooks (defined in the .ino) ────────────────────────────────
 static void appFillStatus(JsonDocument& p);                 // "status" payload body
@@ -44,6 +45,17 @@ static const uint32_t BACKOFF_MIN_MS = 2000;
 static const uint32_t BACKOFF_MAX_MS = 60000;
 static const size_t   SAT_LINE_MAX   = 4096;
 static const uint16_t WANT_MTU       = 247;
+
+// ─── liveness (task watchdog) ───────────────────────────────────────────────
+// satAlive() is called by the main loop task only, at genuine progress points:
+// each loop() pass and each step of the scan / connect sequence. It feeds the
+// task watchdog for that task and the timestamp the keeper task checks before
+// it heart-beats the board on the loop's behalf.
+static volatile uint32_t loopAliveAt = 0;
+static void satAlive() {
+  loopAliveAt = millis();
+  esp_task_wdt_reset();
+}
 
 // ─── logging ────────────────────────────────────────────────────────────────
 static void logf(const char* fmt, ...) {
@@ -408,6 +420,7 @@ static bool connectCar() {
     logf("connect failed (err %d)", client->getLastError());
     return false;
   }
+  satAlive();
   if (client->getMTU() < WANT_MTU) client->exchangeMTU();
   logf("ATT MTU %u", client->getMTU());
   // The car's characteristics are encrypt-only: secure the link up front. The
@@ -417,6 +430,7 @@ static bool connectCar() {
          client->getLastError());
     return false;
   }
+  satAlive();
   NimBLERemoteService* svc = client->getService(SERVICE_UUID);
   if (!svc) { logf("car service not found"); return false; }
   NimBLERemoteCharacteristic* tx = svc->getCharacteristic(TX_UUID);
@@ -474,6 +488,7 @@ static void modeLoop() {
   NimBLEDevice::getScan()->clearResults();
   NimBLEDevice::getScan()->getResults(SAT_SCAN_MS, false);
   NimBLEDevice::getScan()->clearResults();
+  satAlive();
   static uint16_t misses = 0;
   if (!haveTarget) {
     // Car computer off or away: after a while scan less often (power).
@@ -588,6 +603,15 @@ static void modeLoop() {
   sessionTick();
 }
 #endif
+
+// Car link gone (or never authenticated). Read from the keeper task too.
+static bool carLinkLost() {
+#if SAT_MODE_BEACON
+  return !authenticated || discEvent;
+#else
+  return !authenticated || disconnected;
+#endif
+}
 
 // ─── BLE bring-up ───────────────────────────────────────────────────────────
 static void linkSetup() {
