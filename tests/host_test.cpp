@@ -1,4 +1,5 @@
-// Host test for prius_airmate_satellite/protocol.h (status parser, car command mapping).
+// Host test for prius_airmate_satellite/protocol.h (status parser, car command mapping,
+// status payload size, car command queue).
 //   g++ -std=c++17 -I ~/Arduino/libraries/ArduinoJson/src tests/host_test.cpp -o /tmp/host_test && /tmp/host_test
 #include "../prius_airmate_satellite/protocol.h"
 #include <string>
@@ -85,15 +86,128 @@ int main() {
   CHECK(plan("{\"a\":\"display\",\"text\":5}", false) == "ERR:text must be a string");
   CHECK(plan("{\"a\":\"display\"}", false) == "ERR:nothing to set (text, bright)");
 
-  // worst-case status message size (without the once-per-session "rst") (one BLE notification at MTU 247 carries 244 bytes)
-  JsonDocument env, d;
-  d["a"] = "status"; d["ver"] = "airmate-sat-0.2"; d["up"] = 4294967; d["board"] = true;
-  d["t"] = -12.3f; d["sp"] = 21.5f; d["th"] = true; d["h"] = 100; d["fan"] = true; d["usb"] = true;
-  d["mode"] = "R"; d["op"] = "manual"; d["err"] = 127; d["age"] = 12; d["man"] = true; d["btn"] = 15; d["bfw"] = "airmate fw 1.0"; d["vin"] = 24.3f; d["llp"] = 3; d["lls"] = "cooldown";
-  env["id"] = 399; env["d"] = d;
-  std::string line;
-  serializeJson(env, line);
-  printf("worst-case status: %zu bytes + newline\n%s\n", line.size(), line.c_str());
+  // ── status size: one BLE write at MTU 247 carries 244 bytes ──
+  auto wire = [](int32_t id, const JsonDocument& p) { std::string l; JsonDocument e; e["id"] = id; e["d"] = p; serializeJson(e, l); return l; };
+  BoardStatus w;                                   // worst case: longest value of every key
+  w.valid = true; w.t10 = -999; w.s10 = -50; w.a = 1; w.h = 100; w.f = 1; w.p = 1; w.m = 'R'; w.e = 0xFFFFFFFFu;
+  StatusIn win;
+  win.fresh = true; win.bs = &w; win.upS = 4294967; win.ageS = 4294967; win.man = true; win.btn = 15;
+  win.vin = 67.2f; win.lls = "cooldown";
+  StatusOnce once;
+  once.ver = "airmate-sat-0.3"; once.llp = 3; once.bfw = "airmate fw 1.0.0-rc12"; once.rst = "brownout";
+  size_t worstCore = 0, worstAny = 0;
+  for (int32_t id : {300, 499, 99999}) {
+    for (uint8_t pend : {(uint8_t)0, (uint8_t)ONCE_ALL}) {
+      JsonDocument d;
+      d["a"] = "status";
+      uint8_t left = buildStatus(d, id, win, once, pend);
+      std::string l = wire(id, d);
+      CHECK(l.size() + 1 == statusWireBytes(id, d));
+      CHECK(l.size() + 1 <= SAT_STATUS_MAX_BYTES);  // every status fits one write
+      if (!pend) { CHECK(left == 0); if (id == 499) worstCore = l.size() + 1; }
+      if (id == 499 && pend) { worstAny = l.size() + 1; printf("worst-case status (id 499, all once-keys pending, %s left over): %zu bytes incl. newline\n%s\n", left ? "some" : "none", worstAny, l.c_str()); }
+      // every core key is always there
+      for (const char* k : {"a", "up", "board", "t", "sp", "th", "h", "fan", "usb", "mode", "op", "age", "vin", "lls"}) CHECK(!d[k].isNull());
+    }
+  }
+  printf("worst-case status without once-keys (id 499): %zu bytes incl. newline (limit %d)\n", worstCore, SAT_STATUS_MAX_BYTES);
+  CHECK(worstCore <= SAT_STATUS_MAX_BYTES);
+  {
+    // a typical first status: every once-key fits at once; defaults left out
+    BoardStatus t; t.valid = true; t.t10 = 214; t.s10 = 215; t.a = 1; t.h = 0; t.m = 'L';
+    StatusIn tin; tin.fresh = true; tin.bs = &t; tin.upS = 86400; tin.ageS = 0; tin.vin = 24.3f;
+    StatusOnce o; o.ver = "airmate-sat-0.3"; o.llp = 3; o.bfw = "airmate fw 1.0"; o.rst = "power";
+    JsonDocument d; d["a"] = "status";
+    uint8_t left = buildStatus(d, 300, tin, o, ONCE_ALL);
+    printf("typical first status: %zu bytes incl. newline\n", statusWireBytes(300, d));
+    CHECK(left == 0 && d["ver"] == "airmate-sat-0.3" && d["rst"] == "power" && d["llp"] == 3 && d["bfw"] == "airmate fw 1.0");
+    CHECK(d["err"].isNull() && d["man"].isNull() && d["btn"].isNull());
+    CHECK(d["th"] == true && d["fan"] == false && d["usb"] == false && d["mode"] == "L" && d["op"] == "auto");
+    // later status: no once-keys
+    JsonDocument d2; d2["a"] = "status";
+    CHECK(buildStatus(d2, 300, tin, o, 0) == 0 && d2["ver"].isNull() && d2["rst"].isNull() && d2["llp"].isNull() && d2["bfw"].isNull());
+    // bfw unknown: not sent and not left pending
+    StatusOnce o2 = o; o2.bfw = "";
+    JsonDocument d3; d3["a"] = "status";
+    CHECK(buildStatus(d3, 300, tin, o2, ONCE_ALL) == 0 && d3["bfw"].isNull() && d3["ver"] == "airmate-sat-0.3");
+    // no valid board line yet: board keys left out
+    BoardStatus none;
+    tin.bs = &none; tin.fresh = false;
+    JsonDocument d4; d4["a"] = "status";
+    buildStatus(d4, 300, tin, o, 0);
+    CHECK(d4["board"] == false && d4["t"].isNull() && d4["op"].isNull() && !d4["vin"].isNull());
+  }
+  {
+    // once-keys that do not fit stay pending, in order ver, rst, llp, bfw
+    JsonDocument d; d["a"] = "status";
+    uint8_t left = buildStatus(d, 499, win, once, ONCE_ALL);
+    CHECK(statusWireBytes(499, d) <= SAT_STATUS_MAX_BYTES);
+    CHECK(left != 0);                              // the worst case cannot carry them all
+    for (uint8_t bit : {ONCE_VER, ONCE_RST, ONCE_LLP, ONCE_BFW}) {
+      const char* k = bit == ONCE_VER ? "ver" : bit == ONCE_RST ? "rst" : bit == ONCE_LLP ? "llp" : "bfw";
+      CHECK(((left & bit) != 0) == d[k].isNull());
+    }
+    // the next (smaller) status carries the rest
+    StatusIn small = win; small.btn = 0; small.man = false; small.ageS = 0; small.upS = 3600; w.e = 0;
+    JsonDocument d2; d2["a"] = "status";
+    CHECK(buildStatus(d2, 499, small, once, left) == 0);
+    CHECK(statusWireBytes(499, d2) <= SAT_STATUS_MAX_BYTES);
+  }
+
+  // ── car command queue ──
+  {
+    CarQueue cq;
+    const char* err = nullptr;
+    JsonDocument j;
+    deserializeJson(j, "{\"a\":\"set\",\"sp\":21.5}");
+    CHECK(cq.empty());
+    for (int i = 0; i < SAT_CMD_QUEUE; i++) CHECK(cq.push(i == 0 ? "set" : "display", j.as<JsonObjectConst>(), &err));
+    CHECK(cq.full() && cq.len == SAT_CMD_QUEUE);
+    CHECK(!cq.push("auto", j.as<JsonObjectConst>(), &err) && !strcmp(err, "busy"));   // only beyond the queue
+    CHECK(!strcmp(cq.front().name, "set"));
+    JsonDocument back;                             // stored request round-trips
+    deserializeJson(back, cq.front().body);
+    CHECK(back["a"] == "set" && back["sp"] == 21.5);
+    cq.pop();
+    CHECK(!cq.full() && !strcmp(cq.front().name, "display"));
+    CHECK(cq.push("auto", j.as<JsonObjectConst>(), &err));                          // wraps around
+    for (int i = 0; i < SAT_CMD_QUEUE - 1; i++) { CHECK(!strcmp(cq.front().name, "display")); cq.pop(); }
+    CHECK(!strcmp(cq.front().name, "auto"));
+    cq.pop();
+    CHECK(cq.empty());
+    cq.pop();                                      // pop on empty is harmless
+    CHECK(cq.empty() && cq.len == 0);
+    std::string big = "{\"a\":\"display\",\"text\":\"";
+    big += std::string(200, 'x') + "\"}";
+    JsonDocument jb; deserializeJson(jb, big);
+    CHECK(!cq.push("display", jb.as<JsonObjectConst>(), &err) && !strcmp(err, "request too long"));
+    CHECK(cq.push("set", j.as<JsonObjectConst>(), &err));
+    cq.clear();
+    CHECK(cq.empty());
+
+    // the bench sequence: airmate_set mode off (local + set) then airmate_display,
+    // all arriving while the first is still with the board: queued, run in order,
+    // each planned with the manual state the previous one left.
+    const char* seq[] = {"{\"a\":\"manual\",\"heat\":30}", "{\"a\":\"local\"}", "{\"a\":\"set\",\"th\":false}",
+                         "{\"a\":\"display\",\"bright\":3}", "{\"a\":\"display\",\"text\":\"HI\"}"};
+    JsonDocument in[5];
+    for (int i = 0; i < 5; i++) {
+      deserializeJson(in[i], seq[i]);
+      if (i == 0) continue;                        // the first starts at once (not queued)
+      CHECK(cq.push(in[i]["a"], in[i].as<JsonObjectConst>(), &err));
+    }
+    bool manual = true;                            // after `manual` heat 30
+    std::string ran;
+    while (!cq.empty()) {
+      JsonDocument dd; deserializeJson(dd, cq.front().body);
+      CmdPlan pl; const char* e2;
+      CHECK(planCommand(cq.front().name, dd.as<JsonObjectConst>(), manual, pl, &e2) == PLAN_OK);
+      for (int i = 0; i < pl.n; i++) { ran += pl.cmd[i]; ran += ' '; }
+      if (pl.manual > 0) manual = true; else if (pl.manual < 0) manual = false;
+      cq.pop();
+    }
+    CHECK(ran == "L ? A0 ? B3 L ? DHI ? ");      // display bright after local: B3 then back to L
+  }
 
   printf(fails ? "%d FAILED\n" : "all passed\n", fails);
   return fails != 0;

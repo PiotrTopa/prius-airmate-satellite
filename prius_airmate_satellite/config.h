@@ -117,6 +117,17 @@
 #ifndef SAT_STATUS_DT10        // temperature change (°C×10) that counts as a change
 #define SAT_STATUS_DT10 3
 #endif
+// Upper bound for one status line including the envelope and "\n": it must fit
+// one BLE write at MTU 247 (244 bytes). Session-once keys that do not fit are
+// sent in the next status (protocol.h buildStatus).
+#ifndef SAT_STATUS_MAX_BYTES
+#define SAT_STATUS_MAX_BYTES 240
+#endif
+// Car commands that may wait while an earlier one is with the board; they run
+// in arrival order. Only a command beyond these is refused with ack `busy`.
+#ifndef SAT_CMD_QUEUE
+#define SAT_CMD_QUEUE 4
+#endif
 
 // ─── power ──────────────────────────────────────────────────────────────────
 #ifndef SAT_CPU_MHZ            // 80 = lowest clock the BLE controller runs with
@@ -149,7 +160,8 @@
 #define SAT_SCAN_PERIOD_SLOW_MS 60000
 #endif
 // Connection interval once authenticated (units of 1.25 ms). Setup and the
-// auth handshake run at 30–50 ms; afterwards the link drops to 400–500 ms.
+// auth handshake run at 30–50 ms; afterwards the link drops to 400–500 ms
+// (outside bursts, see SAT_BURST_*).
 // Supervision timeout in units of 10 ms (must exceed 2 × max interval).
 #ifndef SAT_CONN_MIN
 #define SAT_CONN_MIN 320
@@ -160,6 +172,34 @@
 #ifndef SAT_CONN_TIMEOUT
 #define SAT_CONN_TIMEOUT 600
 #endif
+// Burst: after any car RX, a queued car command or a board button press the
+// link runs at SAT_BURST_MIN..MAX (units of 1.25 ms, slave latency 0) for
+// SAT_BURST_MS, extended by each new trigger, then drops back to
+// SAT_CONN_MIN..MAX. A burst also covers the first SAT_BURST_MS after auth
+// (commands the car queued during the link gap). 0 disables bursts.
+// The new interval takes effect at the controller's update instant, typically
+// 6+ events after the request (~3 s at 450 ms): it speeds up follow-up commands;
+// the first one is helped by SAT_WRITE_NO_RSP.
+#ifndef SAT_BURST_MS
+#define SAT_BURST_MS 5000
+#endif
+#ifndef SAT_BURST_MIN
+#define SAT_BURST_MIN 12            // 15 ms
+#endif
+#ifndef SAT_BURST_MAX
+#define SAT_BURST_MAX 24            // 30 ms
+#endif
+// Scanner mode: after auth, send payloads to the car as ATT Write Commands
+// (no response) instead of Write Requests, so a status and its ack leave in one
+// connection event instead of one write per 1–2 intervals. The link is
+// encrypted by then (the car's RX characteristic is encrypt-write and supports
+// write-without-response); the link layer still acknowledges and retransmits
+// every packet. A Write Command the stack cannot buffer falls back to a Write
+// Request. Setup and the auth handshake always use Write Requests. 0 = always
+// Write Requests (the reference satellite's behaviour).
+#ifndef SAT_WRITE_NO_RSP
+#define SAT_WRITE_NO_RSP 1
+#endif
 // Beacon mode: advertising interval (units of 0.625 ms), 1 s as the reference.
 #ifndef SAT_ADV_MIN
 #define SAT_ADV_MIN 1600
@@ -168,4 +208,4 @@
 #define SAT_ADV_MAX 1760
 #endif
 
-#define FW_VER "airmate-sat-0.2"
+#define FW_VER "airmate-sat-0.3"

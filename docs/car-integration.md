@@ -11,7 +11,8 @@ yet. The references are to its `docs/SATELLITES.md` and its code as of commit `f
   pairing window, the bond, the certificate, and online/offline in `satellites.nodes[<id>]`.
   The satellite follows the reference satellite's protocol byte for byte (SATELLITES.md §3, §4).
 - **`fw_version`.** The registry takes it from the `ver` key of any authenticated payload
-  (`airmate-sat-0.2`).
+  (`airmate-sat-0.3`; since 0.3 only in the first status of a session, and the registry keeps
+  the last value).
 - **Commands.** `satellite_send` accepts ids 300–499 and passes any payload through:
   ```sh
   # REST command (api/commands.py)
@@ -80,12 +81,24 @@ The firmware validates again and nacks bad requests.
 Notes for the backend:
 - `btn` is a per-status event mask (1 power, 2 purifier, 4 up, 8 down), not a state. A
   status with `btn != 0` should be turned into events, not just stored.
-- `rst` is sent only in the first status of each session; latch it if it should be shown.
+- `ver`, `rst`, `llp` and `bfw` are session-once keys (since 0.3): they come in the first
+  status after auth (`bfw` also when the board banner changes; any that do not fit one write
+  follow in the next status). The backend replaces `telemetry` whole on each status, so all
+  four must be latched, e.g. in `backend/satellite_telemetry.py`
+  `LATCHED_KEYS = ("rst", "ver", "llp", "bfw")`.
+- `err`, `man` and `btn` are left out at their default (0, false, 0); read an absent key as
+  that value. Do not latch them.
 - Manual mode (`op == "manual"`, `man == true`) ends by itself when the link drops (the
   satellite starts its cooldown), so the car has to re-send `manual` after a reconnect if it
   still wants it.
-- A status can exceed one BLE notification (244 bytes at MTU 247); the satellite splits it
-  and the car reassembles lines at `\n` as today.
+- Every status fits one BLE write (≤ 240 bytes including the envelope and newline; 244 fit at
+  MTU 247). Other payloads that do not fit are split, and the car reassembles lines at `\n`.
+- Since 0.3 the scanner satellite sends to the car's RX characteristic with Write Commands
+  (write-without-response, which prius-bled's RX characteristic allows; the link is
+  encrypted by then). Build with `-DSAT_WRITE_NO_RSP=0` for Write Requests.
+- The satellite queues up to 4 car commands behind the one it is executing and runs them in
+  order; `busy` comes only beyond that. The car need not wait for an ack before sending the
+  next command.
 
 ### Change 3: UI
 

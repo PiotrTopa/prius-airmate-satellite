@@ -13,7 +13,8 @@ scanning and linked phases.
 | CPU at 80 MHz, the lowest clock that BLE allows | `SAT_CPU_MHZ` |
 | Main loop wakes every 10 ms; the FreeRTOS idle task executes WFI in between | `SAT_LOOP_MS` |
 | BLE TX power 0 dBm (the car phone is a few metres away) | `SAT_BLE_TX_DBM` |
-| Connection interval 400–500 ms after auth (30–50 ms only during setup and the handshake) | `SAT_CONN_MIN/MAX` |
+| Connection interval 400–500 ms after auth (30–50 ms during setup, the handshake and the first 5 s after auth) | `SAT_CONN_MIN/MAX` |
+| 15–30 ms bursts only around car traffic: 5 s after a car message, a queued command or a board button press (see below) | `SAT_BURST_*` |
 | Scanner: 5 s passive burst every 15 s; after 5 min without the car, one burst per 60 s | `SAT_SCAN_*` |
 | LED off; logging only over USB CDC | `SAT_LED_PIN`, `SAT_LOG` |
 | Board UART is polled with `?` every 5 s. In a light-sleep build the UART is awake only around commands, and the 250 ms status stream is ignored in between | `airmate.h` |
@@ -63,6 +64,37 @@ Averages:
 
 With the stock libraries the idle floor of the CPU dominates. The BLE settings matter only
 while scanning.
+
+### Cost of the fast-interval bursts
+
+An empty connection event keeps the radio on for roughly 1 ms (wake-up and ramp, an empty
+packet each way). At about 40–80 mA above the WFI floor that is roughly 0.04–0.08 mA·s per
+event.
+
+| Interval | Events per second | Extra current while it lasts |
+|---|---|---|
+| 400–500 ms (idle) | ~2.2 | ~0.1–0.2 mA (already in the linked figure above) |
+| 15–30 ms (burst) | ~33–67 | **~+1.5–5 mA** |
+
+The burst lasts `SAT_BURST_MS` (5 s) after the last trigger: a car message, a queued car
+command or a board button press. Periodic and temperature-change statuses do not start a
+burst, and the car sends no keep-alive pings over BLE. The average extra current therefore
+follows how often someone uses the heater:
+
+| Use | Burst duty | Average extra (stock libs) |
+|---|---|---|
+| a few commands per hour | < 1 % | < 0.05 mA |
+| one command per minute | ~8 % | ~0.1–0.4 mA |
+| a command at least every 5 s (worst case) | 100 % | ~1.5–5 mA (about +6–25 % on ~18–25 mA) |
+
+Each reconnect adds 5 s at the 30–50 ms setup interval (~+1–2.5 mA for those 5 s).
+With light sleep (custom libraries) the floor is far lower, so a burst would weigh more
+there: about +2–6 mA while it runs. Set `-DSAT_BURST_MS=0` to keep the long interval at all
+times; commands then take one or two long intervals per write again.
+
+Write Commands (`SAT_WRITE_NO_RSP`) do not add radio time: a status and its ack leave in one
+connection event instead of three to six (three Write Requests, each answered one or two
+events later).
 
 Energy when parked: about 25 mA continuous is about 0.6 Ah per day from the supply rail.
 A linear regulator draws its output current plus its own quiescent current from the input.

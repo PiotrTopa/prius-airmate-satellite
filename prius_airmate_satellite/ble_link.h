@@ -9,8 +9,9 @@
 // Changes from the reference: the application payload is delegated to the
 // app* hooks below (heater telemetry and commands), acks can be deferred until
 // the heater board has answered, the link drops to a long connection interval
-// after auth, TX power and scan/adv timings come from config.h, and the LED is
-// off by default.
+// after auth with short fast bursts around car traffic (SAT_BURST_*), payloads
+// after auth go out as Write Commands (SAT_WRITE_NO_RSP), TX power and scan/adv
+// timings come from config.h, and the LED is off by default.
 //
 // Mode A (default) "scanner satellite": GAP central. Duty-cycled passive scan for
 // the car's service UUID, connect, MTU 247, LE Secure Connections bonding (Just
@@ -45,6 +46,8 @@ static const uint32_t BACKOFF_MIN_MS = 2000;
 static const uint32_t BACKOFF_MAX_MS = 60000;
 static const size_t   SAT_LINE_MAX   = 4096;
 static const uint16_t WANT_MTU       = 247;
+// A status (envelope + "\n" included) must fit one write / notification.
+static_assert(SAT_STATUS_MAX_BYTES <= WANT_MTU - 3, "SAT_STATUS_MAX_BYTES exceeds one BLE write at MTU 247");
 
 // ─── liveness (task watchdog) ───────────────────────────────────────────────
 // satAlive() is called by the main loop task only, at genuine progress points:
@@ -167,7 +170,30 @@ static void dropLink(const char* why, uint32_t backoff = 0) {
 }
 
 static bool sendRaw(const uint8_t* data, size_t len);  // mode-specific
-static void modeOnAuthenticated();                     // mode-specific
+static void modeOnAuthenticated();                     // burst after auth (defined below)
+static bool modeSetConn(bool fast);                    // mode-specific: request burst / long interval
+
+// ─── connection interval bursts (SAT_BURST_*) ──────────────────────────────
+static bool burstOn = false;            // burst parameters requested (and not yet dropped)
+static uint32_t burstUntil = 0;
+static uint32_t burstTryAt = 0;         // last parameter request (retry throttle)
+
+static void burstReconcile() {
+  if (!authenticated) return;
+  uint32_t now = millis();
+  bool want = SAT_BURST_MS > 0 && (int32_t)(burstUntil - now) > 0;
+  if (want == burstOn || now - burstTryAt < 1000) return;
+  burstTryAt = now;
+  if (modeSetConn(want)) burstOn = want;
+}
+
+// Car traffic or a pending command / button event: fast interval for SAT_BURST_MS.
+static void linkBurst() {
+  if (!authenticated || SAT_BURST_MS == 0) return;
+  burstUntil = millis() + SAT_BURST_MS;
+  if (!burstOn) burstTryAt = 0;         // first request without the retry throttle
+  burstReconcile();
+}
 
 static void sendPayload(JsonDocument& payload) {
   JsonDocument env;
@@ -184,9 +210,9 @@ static void sendStatus() {
   if (!authenticated) return;
   JsonDocument p;
   p["a"] = "status";
-  p["ver"] = FW_VER;
-  p["up"] = millis() / 1000;
-  appFillStatus(p);
+  appFillStatus(p);             // everything else, sized to one write (protocol.h buildStatus)
+  size_t n = statusWireBytes(satId, p);
+  if (n > SAT_STATUS_MAX_BYTES) logf("status %u bytes > %u: two writes", (unsigned)n, (unsigned)SAT_STATUS_MAX_BYTES);
   sendPayload(p);
   lastStatus = millis();
 }
@@ -279,6 +305,7 @@ static void handleLine(String line) {
     else logf("ignoring pre-auth '%s'", a);
     return;
   }
+  linkBurst();                          // car traffic: more is likely to follow
   if (strcmp(a, "ping") == 0) { JsonDocument p; p["a"] = "pong"; sendPayload(p); return; }
   if (strcmp(a, "pong") == 0 || strcmp(a, "ack") == 0) return;
   if (strcmp(a, "auth") == 0) { logf("re-auth requested"); authenticated = false; onAuthChallenge(d); return; }
@@ -309,6 +336,8 @@ static void pumpRx() {
 
 static void resetSession() {
   authenticated = false;
+  burstOn = false;
+  burstUntil = 0;
   haveNonces = false;
   lineBuf = "";
   xStreamBufferReset(rxStream);
@@ -321,6 +350,7 @@ static void sessionTick() {
   if (!linkUp) return;
   uint32_t now = millis();
   if (authenticated && now - lastStatus >= SAT_STATUS_MS) sendStatus();
+  burstReconcile();             // drops back to the long interval when the burst is over
   if (!authenticated && now - linkSince >= AUTH_WAIT_MS) dropLink("no auth_ok within 90 s");
 }
 
@@ -376,23 +406,36 @@ static void onNotify(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, boo
 static bool sendRaw(const uint8_t* data, size_t len) {
   if (!client || !client->isConnected() || !rxChr) return false;
   size_t chunk = client->getMTU() > 3 ? client->getMTU() - 3 : 20;
+  // Before auth: Write Request (with response): reliable, and NimBLE re-secures
+  // on insufficient-encryption; an unencrypted Write Command would be dropped
+  // silently. After auth the link is encrypted, so Write Commands (no ATT
+  // response, several per connection event) are safe; the link layer still
+  // acknowledges every packet. A command the host cannot buffer is retried
+  // briefly, then sent as a Write Request (order is kept: the stack sends in
+  // queue order).
+  bool noRsp = SAT_WRITE_NO_RSP && authenticated;
   for (size_t off = 0; off < len; off += chunk) {
     size_t n = min(chunk, len - off);
-    // Write Request (with response): reliable, and NimBLE re-secures on
-    // insufficient-encryption; write commands would be dropped silently.
-    if (!rxChr->writeValue(data + off, n, true)) return false;
+    bool ok = false;
+    for (int t = 0; noRsp && !ok && t < 10; t++) {
+      ok = rxChr->writeValue(data + off, n, false);
+      if (!ok) delay(10);
+    }
+    if (!ok && !rxChr->writeValue(data + off, n, true)) return false;
   }
   return true;
 }
 
-// Long connection interval once the handshake is done: the satellite is the
-// central, so it sets the parameters itself (no peripheral request involved).
-static void modeOnAuthenticated() {
-  if (client && client->isConnected()) {
-    client->updateConnParams(SAT_CONN_MIN, SAT_CONN_MAX, 0, SAT_CONN_TIMEOUT);
-    logf("connection interval -> %u..%u ms", (unsigned)(SAT_CONN_MIN * 5 / 4), (unsigned)(SAT_CONN_MAX * 5 / 4));
-  }
+// The satellite is the central, so it sets the parameters itself (no
+// peripheral request involved).
+static bool modeSetConn(bool fast) {
+  if (!client || !client->isConnected()) return false;
+  uint16_t lo = fast ? SAT_BURST_MIN : SAT_CONN_MIN, hi = fast ? SAT_BURST_MAX : SAT_CONN_MAX;
+  bool ok = client->updateConnParams(lo, hi, 0, SAT_CONN_TIMEOUT);
+  logf("connection interval -> %u..%u ms%s", (unsigned)(lo * 5 / 4), (unsigned)(hi * 5 / 4), ok ? "" : " (refused, will retry)");
+  return ok;
 }
+
 
 static void scheduleRetry(uint32_t extra) {
   uint32_t wait = max(backoff, extra);
@@ -544,11 +587,15 @@ static bool sendRaw(const uint8_t* data, size_t len) {
   return true;
 }
 
-// The car (central) owns the connection parameters; ask for a long interval.
-static void modeOnAuthenticated() {
-  if (server && connHandle != BLE_HS_CONN_HANDLE_NONE)
-    server->updateConnParams(connHandle, SAT_CONN_MIN, SAT_CONN_MAX, 0, SAT_CONN_TIMEOUT);
+// The car (central) owns the connection parameters; ask for burst / long ones.
+static bool modeSetConn(bool fast) {
+  if (!server || connHandle == BLE_HS_CONN_HANDLE_NONE) return false;
+  uint16_t lo = fast ? SAT_BURST_MIN : SAT_CONN_MIN, hi = fast ? SAT_BURST_MAX : SAT_CONN_MAX;
+  server->updateConnParams(connHandle, lo, hi, 0, SAT_CONN_TIMEOUT);
+  logf("connection interval request %u..%u ms", (unsigned)(lo * 5 / 4), (unsigned)(hi * 5 / 4));
+  return true;
 }
+
 
 static void startAdvertising() {
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
@@ -603,6 +650,16 @@ static void modeLoop() {
   sessionTick();
 }
 #endif
+
+// After the handshake the link still runs at the setup parameters (30–50 ms):
+// that counts as the first burst (the car may have commands queued from the
+// link gap). sessionTick → burstReconcile drops to the long interval after
+// SAT_BURST_MS and retries until the stack takes the request.
+static void modeOnAuthenticated() {
+  burstOn = true;
+  burstUntil = millis() + SAT_BURST_MS;
+  burstTryAt = 0;
+}
 
 // Car link gone (or never authenticated). Read from the keeper task too.
 static bool carLinkLost() {

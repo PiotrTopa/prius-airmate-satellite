@@ -37,8 +37,19 @@ static bool manualAcked = false;         // the last manual-entering group has c
 static uint32_t manualAckAt = 0;
 static uint32_t lastLocalAt = 0;         // last `L` queued by the satellite itself
 
+// Car commands waiting for the board (protocol.h CarQueue); one car group is
+// with the board at a time (carGroup).
+static CarQueue carQ;
+static int carGroup = -1;
+
+static void carQueueFlush(const char* why) {
+  if (carQ.empty()) return;
+  logf("dropping %u queued car command(s): %s", (unsigned)carQ.len, why);
+  carQ.clear();                   // no acks: the link is gone, the next status tells the truth
+}
+
 static void leaveManual(const char* why, bool flush = false) {
-  if (flush) boardFlush();        // car commands still queued must not run after this
+  if (flush) { carQueueFlush(why); boardFlush(); }   // car commands still queued must not run after this
   manualHold = false;
   manualAcked = false;
   lastLocalAt = millis();
@@ -60,7 +71,8 @@ static void startCooldown(const char* why) {
   coolHold = true;
   coolSince = millis();
   lls = "cooldown";
-  boardFlush();                   // car commands still queued must not run after this
+  carQueueFlush(why);             // car commands still queued must not run after this
+  boardFlush();
   logf("cooldown (%s): A0, H0, F1 for %lu s", why, (unsigned long)(SAT_COOLDOWN_MS / 1000));
   boardEnqueueFront("F1");        // front, in reverse: A0, H0, F1 go out next
   boardEnqueueFront("H0");
@@ -91,6 +103,7 @@ static bool groupManual[NGROUP];
 static void appGroupDone(int group, bool ok, const char* err) {
   const char* cmd = groupCmd[group] ? groupCmd[group] : "?";
   groupCmd[group] = nullptr;
+  if (group == carGroup) carGroup = -1;   // the next queued car command may start (carQueuePump)
   if (groupManual[group]) { groupManual[group] = false; manualAcked = true; manualAckAt = millis(); }
   if (carLinkLost()) return;    // link went away meanwhile: the next status tells the truth
   sendStatus();                 // the group ends with `?`, so the status is fresh
@@ -106,6 +119,7 @@ static bool queueGroup(const char* name, const char (*cmds)[12], uint8_t n, bool
   groupManual[g] = manual;
   groups[g].remaining = 1;      // guard: no completion while enqueuing
   for (uint8_t i = 0; i < n; i++) boardEnqueue(cmds[i], g);
+  carGroup = g;
   groupMemberDone(g, true, nullptr);
   return true;
 }
@@ -126,44 +140,53 @@ static const char* resetReason() {
   }
 }
 
-static bool rstPending = false;
+// Session-once status keys still to send (protocol.h ONCE_*): all of them at
+// each auth, `bfw` again when the board banner changes.
+static uint8_t oncePending = 0;
 
 // ─── hooks for ble_link.h ───────────────────────────────────────────────────
 static void appFillStatus(JsonDocument& p) {
-  bool fresh = boardFresh();
-  p["board"] = fresh;
-  if (bs.valid) {
-    p["t"] = bs.t10 / 10.0f;
-    p["sp"] = bs.s10 / 10.0f;
-    p["th"] = bs.a != 0;
-    p["h"] = bs.h;
-    p["fan"] = bs.f != 0;
-    p["usb"] = bs.p != 0;
-    p["mode"] = String(bs.m);
-    p["op"] = opMode(bs);
-    p["err"] = bs.e;
-    p["age"] = (millis() - bs.at) / 1000;
-  }
-  p["man"] = (bool)manualHold;
-  p["btn"] = (int)btnEvents;
+  static char bfwSent[sizeof boardFw] = "";
+  if (strcmp(bfwSent, boardFw)) { strlcpy(bfwSent, boardFw, sizeof bfwSent); oncePending |= ONCE_BFW; }
+  StatusIn in;
+  in.fresh = boardFresh();
+  in.bs = &bs;
+  in.upS = millis() / 1000;
+  in.ageS = (millis() - bs.at) / 1000;
+  in.man = manualHold;
+  in.btn = btnEvents;
   btnEvents = 0;
   btnAt = 0;
-  if (boardFw[0]) p["bfw"] = boardFw;
-  p["vin"] = roundf(readVin() * 10) / 10.0f;
-  p["llp"] = SAT_LINK_LOSS_ACTION;
-  p["lls"] = lls;
-  if (rstPending) { p["rst"] = resetReason(); rstPending = false; }   // first status of each session
+  in.vin = roundf(readVin() * 10) / 10.0f;
+  in.lls = lls;
+  StatusOnce once;
+  once.ver = FW_VER;
+  once.llp = SAT_LINK_LOSS_ACTION;
+  once.bfw = boardFw;
+  once.rst = resetReason();
+  oncePending = buildStatus(p, satId, in, once, oncePending);
 }
 
-static bool appHandleCommand(const char* a, JsonObject d) {
+// Starts the oldest queued car command once the board holds no car group.
+// It is planned now, against the manual state the earlier commands left.
+static void carQueuePump() {
+  if (carQ.empty()) return;
+  if (carLinkLost()) { carQueueFlush("car link lost"); return; }
+  if (carGroup >= 0) return;
+  const CarReq& req = carQ.front();
+  const char* name = req.name;
+  JsonDocument doc;
+  deserializeJson(doc, req.body);
   CmdPlan plan;
   const char* err;
-  PlanResult r = planCommand(a, d, manualHold, plan, &err);
-  if (r == PLAN_UNKNOWN) return false;
-  if (r == PLAN_ERR) { sendAck(a, false, err); return true; }
-  const char* name = !strcmp(a, "status") ? "status" : !strcmp(a, "local") ? "local" : !strcmp(a, "auto") ? "auto" :
-                     !strcmp(a, "set") ? "set" : !strcmp(a, "manual") ? "manual" : "display";
-  if (!queueGroup(name, plan.cmd, plan.n, plan.manual > 0)) { sendAck(a, false, "busy"); return true; }
+  PlanResult r = planCommand(name, doc.as<JsonObjectConst>(), manualHold, plan, &err);
+  if (r != PLAN_OK) {             // cannot happen (validated on arrival; validation is state-free)
+    carQ.pop();
+    sendAck(name, false, err ? err : "unknown command");
+    return;
+  }
+  if (!queueGroup(name, plan.cmd, plan.n, plan.manual > 0)) return;   // board queue full: next pass
+  carQ.pop();
   if (plan.manual > 0) {
     manualHold = true;
     manualAcked = false;
@@ -175,14 +198,28 @@ static bool appHandleCommand(const char* a, JsonObject d) {
   }
   char logline[64] = "";
   for (uint8_t i = 0; i + 1 < plan.n; i++) { strlcat(logline, " ", sizeof logline); strlcat(logline, plan.cmd[i], sizeof logline); }
-  logf("car %s:%s", name, logline);
+  logf("car %s:%s%s", name, logline, carQ.empty() ? "" : " (more queued)");
+}
+
+// Validates a car command and queues it; it runs after the ones before it.
+// `busy` only when SAT_CMD_QUEUE commands are already waiting.
+static bool appHandleCommand(const char* a, JsonObject d) {
+  CmdPlan plan;
+  const char* err;
+  PlanResult r = planCommand(a, d, manualHold, plan, &err);
+  if (r == PLAN_UNKNOWN) return false;
+  if (r == PLAN_ERR) { sendAck(a, false, err); return true; }
+  const char* name = !strcmp(a, "status") ? "status" : !strcmp(a, "local") ? "local" : !strcmp(a, "auto") ? "auto" :
+                     !strcmp(a, "set") ? "set" : !strcmp(a, "manual") ? "manual" : "display";
+  if (!carQ.push(name, d, &err)) { sendAck(a, false, err); return true; }
+  carQueuePump();                 // starts at once when nothing is ahead of it
   return true;
 }
 
 // Runs before any car command of the new session is handled, so the cooldown's
 // F0 / L are queued ahead of the car's commands.
 static void appOnAuthenticated() {
-  rstPending = true;
+  oncePending = ONCE_ALL;
   endCooldown("aborted, car link back");
 }
 
@@ -192,6 +229,7 @@ static void statusOnChange() {
   static BoardStatus last;
   if (!authenticated) { lastFresh = false; last.valid = false; btnEvents = 0; btnAt = 0; return; }
   // Button press: report it once the board's next S line (250 ms) carries the effect.
+  if (btnAt) linkBurst();         // someone is at the board: the car may answer
   if (btnAt && millis() - btnAt >= 300) { sendStatus(); lastFresh = boardFresh(); last = bs; lastMan = manualHold; return; }
   bool fresh = boardFresh();
   bool changed = fresh != lastFresh || manualHold != lastMan;
@@ -199,6 +237,8 @@ static void statusOnChange() {
     changed |= !last.valid || bs.h != last.h || bs.f != last.f || bs.p != last.p || bs.s10 != last.s10 ||
                bs.a != last.a || bs.m != last.m || bs.e != last.e || abs(bs.t10 - last.t10) >= SAT_STATUS_DT10;
   }
+  // Session-once keys that did not fit the last status go out with the next one.
+  changed |= oncePending != 0;
   if (!changed || millis() - lastStatus < SAT_STATUS_MIN_MS) return;
   sendStatus();
   lastFresh = fresh;
@@ -293,6 +333,7 @@ void setup() {
 void loop() {
   boardPoll();
   modeLoop();
+  carQueuePump();
   boardPoll();
   linkLossPolicy();               // before manualSupervise: it marks the start of a gap
   manualSupervise();

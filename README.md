@@ -77,6 +77,11 @@ Build options are `-D` flags passed with
 | `SAT_LED_PIN` / `SAT_LED_RGB` | -1 / 0 | `8` / `1` uses the SuperMini's WS2812 (bench only; costs current) |
 | `SAT_LOG` | 1 | log to USB CDC at 115200 |
 | `SAT_BLE_TX_DBM` | 0 | BLE transmit power |
+| `SAT_BURST_MS` | 5000 | fast connection interval for this long after car traffic, a queued command or a button press (0 = never) |
+| `SAT_BURST_MIN` / `SAT_BURST_MAX` | 12 / 24 | burst interval in 1.25 ms units (15–30 ms, slave latency 0) |
+| `SAT_CONN_MIN` / `SAT_CONN_MAX` | 320 / 400 | interval outside bursts (400–500 ms) |
+| `SAT_WRITE_NO_RSP` | 1 | scanner mode: after auth, send to the car with Write Commands (no ATT response); 0 = Write Requests as the reference satellite |
+| `SAT_CMD_QUEUE` | 4 | car commands that may wait behind the one being executed; one more gets `busy` |
 
 The default link-loss action is the cooldown: 10 s after the car link drops (or 10 s after
 boot without a car link) the satellite sends `A0` (thermostat off), then `H0` and `F1`
@@ -121,13 +126,23 @@ Every payload travels inside the car's normal envelope `{"id":<sat_id>,"d":{...}
 
 **Satellite → car**: `status` is sent after auth, after every command, about 0.3 s after a
 button press, on any change (at most every 2 s; a temperature change counts at 0.3 °C or
-more) and every 30 s:
+more) and every 30 s. The first status of a session:
 
 ```json
-{"a":"status","ver":"airmate-sat-0.2","up":1234,"board":true,
- "t":21.4,"sp":21.5,"th":true,"h":100,"fan":true,"usb":true,"mode":"L","op":"auto","err":0,"age":0,
- "man":false,"btn":0,"bfw":"airmate fw 1.0","vin":24.3,"llp":3,"lls":"ok"}
+{"a":"status","up":1234,"board":true,"t":21.4,"sp":21.5,"th":true,"h":100,"fan":true,
+ "usb":true,"mode":"L","op":"auto","age":0,"vin":24.3,"lls":"ok",
+ "ver":"airmate-sat-0.3","rst":"power","llp":3,"bfw":"airmate fw 1.0"}
 ```
+
+Every status fits one BLE write (≤ 240 bytes with the envelope and newline; 244 bytes fit
+at MTU 247), checked by `tests/host_test.cpp` for the longest value of every key:
+- `err`, `man` and `btn` are left out at their default (0, false, 0). An absent key means
+  that value.
+- `ver`, `rst`, `llp` and `bfw` are session-once keys: they come in the first status after
+  auth (`bfw` also when the board banner changes), and the car keeps them. Any that do not
+  fit go in the next status, about 2 s later.
+- The other keys are in every status (the `t` … `age` board keys once a valid board status
+  line has arrived).
 
 | Key | Meaning | Board field |
 |---|---|---|
@@ -143,9 +158,11 @@ more) and every 30 s:
 | `age` | seconds since that status line | |
 | `man` | the satellite holds the board in manual mode for the car | |
 | `btn` | buttons pressed since the previous status: 1 power, 2 purifier, 4 up, 8 down | `K…`, `k` |
-| `bfw` | board firmware banner (once seen) | `I …` |
+| `bfw` | board firmware banner (session-once, once seen) | `I …` |
 | `vin` | supply voltage at GPIO1, V | |
-| `llp` | the compiled `SAT_LINK_LOSS_ACTION` | |
+| `llp` | the compiled `SAT_LINK_LOSS_ACTION` (session-once) | |
+| `ver` | satellite firmware version (session-once) | |
+| `up` | satellite uptime, s | |
 | `lls` | outcome of the latest car link gap: `ok` (no action), `cooldown` (cooldown started, cut short by the car's return), `off` (action completed, heating off) | |
 | `rst` | reset reason of the satellite (`power`, `wdt`, `panic`, `brownout`, `sw`, `ext`, …); first status of each session only | |
 
@@ -167,8 +184,22 @@ arrived.
 Every command ends with `?`. Once the board has answered every part, the satellite sends a
 fresh `status` and then `{"a":"ack","cmd":"set","ok":true}`. On failure the ack is
 `{"a":"ack","cmd":"set","ok":false,"err":"sp out of range"}`; the possible errors are
-`board ERR`, `board timeout`, `busy`, validation messages (nothing is sent then) and
-`unknown command`.
+`board ERR`, `board timeout`, `busy`, `request too long`, validation messages (nothing is
+sent then) and `unknown command`.
+
+Commands are validated on arrival (a validation error is acked at once) and then run one at
+a time in arrival order: a command sent while another is still with the board waits, and its
+board commands are planned when it starts, so it sees the manual state the earlier ones left.
+Up to `SAT_CMD_QUEUE` (4) commands can wait; only a command beyond those gets `busy`.
+Waiting commands are dropped without an ack when the car link is lost.
+
+Latency: the link idles at a 400–500 ms connection interval. Car traffic, a queued command
+or a board button press switches it to 15–30 ms for 5 s (each new trigger extends it), and
+the first 5 s after auth run fast too. The controller applies a new interval only some
+connection events after the request (typically 6+, about 3 s at 450 ms), so the burst speeds
+up follow-up commands. The first command after a quiet period is helped by Write Commands
+(`SAT_WRITE_NO_RSP`): its status and ack leave in one connection event instead of one write
+per 1–2 intervals.
 
 Manual mode (`manual`, or `display` with custom text):
 - The board's thermostat stops regulating; the car owns heater and fan (`op` `manual`,
@@ -196,13 +227,14 @@ telemetry, the car side needs changes, listed in
 | Board manual heater watchdog | 3 s without `?`/`P`/manual command in manual mode | heater request 0, `err` 0x10; after 10 s back to the thermostat, thermostat **off** |
 | Board ESP health check | 30 s without any valid command | thermostat, heater and USB off, fan after-run, `err` 0x40, display `ESP`; thermostat stays off when the ESP returns |
 | Satellite task watchdog | 30 s without progress of the main loop or the keeper task | ESP reset; the next session's first status carries `rst:"wdt"` |
-| Satellite keeper task | main loop stalled (BLE scan / connect / slow writes) | sends `H0` if the car link was lost in manual mode; heart-beats the board only while the loop showed progress within 25 s, so a hung loop is not masked and the board's 30 s health check takes over |
+| Satellite keeper task | main loop stalled (BLE scan / connect / Write Requests at the long interval) | sends `H0` if the car link was lost in manual mode; heart-beats the board only while the loop showed progress within 25 s, so a hung loop is not masked and the board's 30 s health check takes over |
 | Car link loss | 10 s (`SAT_LINK_LOSS_MS`, also from boot); at once in manual mode | `SAT_LINK_LOSS_ACTION` 3 (default): `A0`, heater 0 + fan on for 60 s, then `F0`, `L`; `lls` reports it |
 
 ## Power
 
 The satellite does not use Wi-Fi, runs the CPU at 80 MHz, uses a 400–500 ms connection
-interval and 0 dBm transmit power, and scans less often when the car is away. The stock
+interval (15–30 ms bursts of 5 s around car traffic) and 0 dBm transmit power, and scans
+less often when the car is away. The stock
 Arduino-ESP32 libraries are built without power management, so the chip does not light-sleep.
 The current budget, estimates for a light-sleep build, and the LDO choice are in
 [docs/power.md](docs/power.md). All figures are estimates until measured.
@@ -214,11 +246,12 @@ prius_airmate_satellite/
   prius_airmate_satellite.ino   app: telemetry, commands, link-loss policy, power setup
   config.h                      pins, ids, timings, policies
   airmate.h                     board UART client (command queue, heartbeat, keeper task)
-  protocol.h                    pure logic: status line parser, car command → board commands
+  protocol.h                    pure logic: status line parser, car command → board commands,
+                                status payload builder, car command queue
   ble_link.h                    BLE link + Ed25519 auth (from the car repo's reference satellite)
   provision.example.h           placeholder keys (the real provision.h is git-ignored)
 tools/blob2header.py            prius-satkey blob → provision.h (from the reference satellite)
-tests/host_test.cpp             host test of protocol.h (g++, ArduinoJson headers)
+tests/host_test.cpp             host test of protocol.h: parser, command plans, status size, command queue
 docs/power.md                   current budget, LDO
 docs/car-integration.md         car-side changes needed to show/control the heater
 ```

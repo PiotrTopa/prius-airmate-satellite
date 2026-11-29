@@ -241,3 +241,109 @@ static PlanResult planCommand(const char* a, JsonObjectConst d, bool manual, Cmd
   }
   return PLAN_UNKNOWN;
 }
+
+// ─── status payload (satellite → car) ───────────────────────────────────────
+// One status must fit one BLE write / notification: 244 bytes at MTU 247, and
+// the envelope + "\n" are counted against SAT_STATUS_MAX_BYTES (240 = 3 bytes
+// of headroom below 244 after the newline). To get there:
+//  - keys at their default are left out: `err` 0, `man` false, `btn` 0
+//    (an absent key means exactly that value),
+//  - `ver`, `llp`, `bfw` and `rst` are session-once keys: sent in the first
+//    status of a session (and `bfw` again when the board banner changes); the
+//    car latches them. If they do not all fit, the rest go in the next status.
+#ifndef SAT_STATUS_MAX_BYTES
+#define SAT_STATUS_MAX_BYTES 240
+#endif
+
+struct StatusIn {
+  bool fresh = false;             // a valid S line within SAT_BOARD_STALE_MS
+  const BoardStatus* bs = nullptr;
+  uint32_t upS = 0;               // satellite uptime, s
+  uint32_t ageS = 0;              // age of the last S line, s
+  bool man = false;               // the satellite holds manual mode for the car
+  int btn = 0;                    // button events since the previous status
+  float vin = 0;                  // supply voltage, V (already rounded to 0.1)
+  const char* lls = "ok";
+};
+struct StatusOnce {
+  const char* ver = "";
+  int llp = 0;
+  const char* bfw = "";           // "" = not known yet (never sent)
+  const char* rst = "";
+};
+enum : uint8_t { ONCE_VER = 1, ONCE_RST = 2, ONCE_LLP = 4, ONCE_BFW = 8, ONCE_ALL = 15 };
+
+// Bytes of `{"id":<id>,"d":<p>}` plus the trailing newline.
+static size_t statusWireBytes(int32_t id, const JsonDocument& p) {
+  JsonDocument env;
+  env["id"] = id;
+  env["d"] = p;
+  return measureJson(env) + 1;
+}
+
+// Fills `p` (which already holds "a":"status") with the core keys, the
+// non-default keys and as many pending session-once keys (in the order ver,
+// rst, llp, bfw) as fit in maxBytes. Returns the once-keys still pending.
+static uint8_t buildStatus(JsonDocument& p, int32_t id, const StatusIn& in, const StatusOnce& once,
+                           uint8_t pending, size_t maxBytes = SAT_STATUS_MAX_BYTES) {
+  p["up"] = in.upS;
+  p["board"] = in.fresh;
+  if (in.bs && in.bs->valid) {
+    const BoardStatus& b = *in.bs;
+    p["t"] = b.t10 / 10.0f;
+    p["sp"] = b.s10 / 10.0f;
+    p["th"] = b.a != 0;
+    p["h"] = b.h;
+    p["fan"] = b.f != 0;
+    p["usb"] = b.p != 0;
+    char m[2] = {b.m, 0};
+    p["mode"] = m;                // copied (char* → string copy)
+    p["op"] = opMode(b);
+    if (b.e) p["err"] = b.e;
+    p["age"] = in.ageS;
+  }
+  if (in.man) p["man"] = true;
+  if (in.btn) p["btn"] = in.btn;
+  p["vin"] = in.vin;
+  p["lls"] = in.lls;
+  if (!once.bfw || !once.bfw[0]) pending &= ~ONCE_BFW;   // nothing to send (yet)
+  for (uint8_t bit = ONCE_VER; bit <= ONCE_BFW; bit <<= 1) {
+    if (!(pending & bit)) continue;
+    const char* key = bit == ONCE_VER ? "ver" : bit == ONCE_RST ? "rst" : bit == ONCE_LLP ? "llp" : "bfw";
+    if (bit == ONCE_LLP) p[key] = once.llp;
+    else p[key] = bit == ONCE_VER ? once.ver : bit == ONCE_RST ? once.rst : once.bfw;
+    if (statusWireBytes(id, p) > maxBytes) { p.remove(key); continue; }
+    pending &= ~bit;
+  }
+  return pending;
+}
+
+// ─── car command queue ──────────────────────────────────────────────────────
+// Car commands wait here (validated, in arrival order) while an earlier one is
+// still with the board; the app starts the next one when the board queue holds
+// no car group. The request is kept as JSON and planned only when it starts,
+// so the plan sees the manual state the earlier commands left behind.
+#ifndef SAT_CMD_QUEUE              // car commands that may wait; one more beyond them → `busy`
+#define SAT_CMD_QUEUE 4
+#endif
+static const size_t CARQ_BODY = 160;
+struct CarReq { const char* name; char body[CARQ_BODY]; };
+struct CarQueue {
+  CarReq q[SAT_CMD_QUEUE];
+  uint8_t head = 0, len = 0;
+  bool full() const { return len >= SAT_CMD_QUEUE; }
+  bool empty() const { return !len; }
+  // false + *err ("busy" / "request too long") when it cannot be queued.
+  bool push(const char* name, JsonObjectConst d, const char** err) {
+    if (full()) { *err = "busy"; return false; }
+    CarReq& r = q[(head + len) % SAT_CMD_QUEUE];
+    if (measureJson(d) >= sizeof r.body) { *err = "request too long"; return false; }
+    serializeJson(d, r.body, sizeof r.body);
+    r.name = name;
+    len++;
+    return true;
+  }
+  const CarReq& front() const { return q[head]; }
+  void pop() { if (len) { head = (head + 1) % SAT_CMD_QUEUE; len--; } }
+  void clear() { head = 0; len = 0; }
+};
