@@ -69,13 +69,28 @@ Top level:
 |---|---|
 | `id`, `label` | control id (slug), label |
 | `type` | `switch`, `enum` (`options`), `number` (`min`, `max`, `step`, `decimals`; a stepper with Set), `button` |
+| `options[]` | enum only: `{value, label}`; an option may carry its own `command` and `confirm`, used instead of the control's when that option is picked |
 | `value` | metric that holds the current value (switch, enum, number) |
 | `fields[]` | button only: inputs collected before sending (`switch`, `enum`, `number`, `text` with `max_length`/`pattern`), each with a `default` |
-| `command` | `{name, params}`; param values may be `"$sat_id"`, `"$value"` (the control's new value) or `"$field.<id>"`. A placeholder that resolves to null or `""` drops the param |
+| `command` | `{name, params}`; param values may be `"$sat_id"`, `"$value"` (the control's new value), `"$field.<id>"`, `"$metric.<key>"` (the metric's current telemetry value) or `{"$metric": "<key>", "default": <value>}` (the same, with a fallback while the value is unknown). A placeholder that resolves to null or `""` drops the param |
+| `visible_when` | show the control only while a metric has given values: `{"metric": "op", "in": ["auto"]}` or `{"metric": …, "not_in": […]}`, or a list of such clauses that must all hold. The values must be valid for the metric (enum options, bools, numbers). While the metric's value is unknown (no telemetry, wrong type) the control is hidden. Without it the control is always shown |
 | `advanced` | hidden behind the Advanced toggle with `advanced_warning` |
 | `confirm` | the UI asks before sending |
 | `hint`, `tone`, `icon`, `placement` | small print, button tone, icon hint, `header` (card header) or `body` |
 
+`visible_when`, per-option commands and `$metric` placeholders are additive (format 1): car software
+that predates them would show every control and send the control's own command, so the car vendors the
+manifest together with the dashboard that understands it.
+
 The car's command still validates every parameter and the firmware validates again, so the manifest
-only shapes the UI. The heater's controls use `airmate_set`, `airmate_local`, `airmate_display` and
-`airmate_status`.
+only shapes the UI. The heater's controls use `airmate_set`, `airmate_display` and `airmate_status`.
+
+The heater's mode control is a three-way switch from `op`:
+
+| Mode | Command | Controls shown |
+|---|---|---|
+| Auto | `airmate_set mode=auto` (set-point kept) | Set-point, USB output |
+| Off | `airmate_set mode=off` | USB output |
+| Manual | `airmate_set mode=manual heat=0 fan=<current fan, else on>` after a confirm | Heater duty (0–100 %, step 5; `mode=manual heat=<v>`), PTC fan (`mode=manual fan=<v>`; the board keeps the fan on while the heater runs), USB output |
+
+The Advanced section keeps only the board display text and brightness.

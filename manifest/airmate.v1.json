@@ -25,10 +25,12 @@
     "controls": [
       "mode",
       "setpoint",
+      "heat",
+      "fan",
       "usb"
     ]
   },
-  "advanced_warning": "Manual mode drives the heater directly and bypasses the thermostat. The board still applies its own limits (over-temperature and NTC latches, heater and ESP watchdogs), and the satellite ends manual mode when the car link drops. Custom display text also puts the board in manual mode (text \"auto\" hands the display back). Use Auto to hand back.",
+  "advanced_warning": "Custom display text puts the board in manual mode: the thermostat stops regulating (text \"auto\" hands the display back; Auto returns to the thermostat). The board still applies its own limits, and the satellite ends manual mode when the car link drops.",
   "metrics": [
     {
       "key": "t",
@@ -369,6 +371,23 @@
         {
           "value": "off",
           "label": "Off"
+        },
+        {
+          "value": "manual",
+          "label": "Manual",
+          "confirm": "Manual: the thermostat stops regulating until Auto. Starts with the heater at 0 %; board limits stay active and manual ends if the car link drops.",
+          "command": {
+            "name": "airmate_set",
+            "params": {
+              "sat_id": "$sat_id",
+              "mode": "manual",
+              "heat": 0,
+              "fan": {
+                "$metric": "fan",
+                "default": true
+              }
+            }
+          }
         }
       ],
       "command": {
@@ -396,6 +415,59 @@
           "sat_id": "$sat_id",
           "setpoint": "$value"
         }
+      },
+      "visible_when": {
+        "metric": "op",
+        "in": [
+          "auto"
+        ]
+      }
+    },
+    {
+      "id": "heat",
+      "label": "Heater duty",
+      "type": "number",
+      "value": "h",
+      "unit": "%",
+      "min": 0,
+      "max": 100,
+      "step": 5,
+      "decimals": 0,
+      "default": 0,
+      "visible_when": {
+        "metric": "op",
+        "in": [
+          "manual"
+        ]
+      },
+      "command": {
+        "name": "airmate_set",
+        "params": {
+          "sat_id": "$sat_id",
+          "mode": "manual",
+          "heat": "$value"
+        }
+      }
+    },
+    {
+      "id": "fan",
+      "label": "PTC fan",
+      "type": "switch",
+      "value": "fan",
+      "visible_when": {
+        "metric": "op",
+        "in": [
+          "manual"
+        ]
+      },
+      "hint": "the board keeps the fan on while the heater runs",
+      "command": {
+        "name": "airmate_set",
+        "params": {
+          "sat_id": "$sat_id",
+          "mode": "manual",
+          "fan": "$value"
+        }
       }
     },
     {
@@ -408,56 +480,6 @@
         "params": {
           "sat_id": "$sat_id",
           "usb": "$value"
-        }
-      }
-    },
-    {
-      "id": "manual",
-      "label": "Apply manual",
-      "type": "button",
-      "advanced": true,
-      "tone": "amber",
-      "confirm": "Drive the heater manually? The thermostat stops regulating until Auto.",
-      "fields": [
-        {
-          "id": "heat",
-          "label": "Heater duty",
-          "type": "number",
-          "unit": "%",
-          "min": 0,
-          "max": 100,
-          "step": 5,
-          "decimals": 0,
-          "default": 0,
-          "input": "slider"
-        },
-        {
-          "id": "fan",
-          "label": "Fan",
-          "type": "switch",
-          "default": true
-        }
-      ],
-      "command": {
-        "name": "airmate_set",
-        "params": {
-          "sat_id": "$sat_id",
-          "mode": "manual",
-          "heat": "$field.heat",
-          "fan": "$field.fan"
-        }
-      }
-    },
-    {
-      "id": "local",
-      "label": "Leave manual",
-      "type": "button",
-      "advanced": true,
-      "hint": "board thermostat in charge, on/off unchanged",
-      "command": {
-        "name": "airmate_local",
-        "params": {
-          "sat_id": "$sat_id"
         }
       }
     },
