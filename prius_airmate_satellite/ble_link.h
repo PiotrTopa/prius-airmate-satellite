@@ -31,6 +31,9 @@
 #include <esp_random.h>
 #include <freertos/stream_buffer.h>
 #include <esp_task_wdt.h>
+#include <esp_attr.h>
+#include <nvs.h>
+#include "nimble/nimble/host/include/host/ble_store.h"
 
 // ─── application hooks (defined in the .ino) ────────────────────────────────
 static void appFillStatus(JsonDocument& p);                 // "status" payload body
@@ -59,6 +62,66 @@ static void satAlive() {
   loopAliveAt = millis();
   esp_task_wdt_reset();
 }
+
+// ─── blocking BLE steps (guard + reset diagnostics) ─────────────────────────
+// NimBLE-Arduino's blocking calls wait without a timeout of their own
+// (connect: connect timeout x (1 + connect-fail retries); MTU / pairing /
+// discovery / writes with response: until the stack's 30 s ATT/SMP timeout),
+// i.e. as long as or longer than the 30 s task watchdog. Each blocking step is
+// marked here; bleGuardTask aborts a step that overruns its own limit by
+// cancelling the connect / dropping the link (the stack then completes the
+// wait with an error), so a stalled car never trips the watchdog. The step is
+// also kept in RTC memory that survives a reset: if the watchdog fires anyway
+// (safety net), the next session reports e.g. rst "wdt@secure".
+enum BleStep : uint8_t {
+  STEP_LOOP = 0, STEP_SCAN, STEP_CONNECT, STEP_MTU, STEP_SECURE, STEP_DISCOVER, STEP_SUBSCRIBE,
+  STEP_HELLO, STEP_WRITE, STEP_TEARDOWN, STEP_BOOT, STEP_COUNT
+};
+static const char* const STEP_NAMES[STEP_COUNT] = {
+  "loop", "scan", "connect", "mtu", "secure", "discover", "subscribe", "hello", "write", "teardown", "boot"
+};
+struct StepRec { uint32_t magic; uint32_t step; uint32_t check; };
+static const uint32_t STEP_MAGIC = 0x53415453;   // "SATS"
+RTC_NOINIT_ATTR static StepRec rtcStep;
+static volatile uint8_t bleStep = STEP_BOOT;
+static volatile uint32_t bleStepAt = 0;
+static int8_t prevBootStep = -1;                // step recorded when the previous boot ended
+
+static void stepStore(uint8_t s) {
+  rtcStep.magic = STEP_MAGIC;
+  rtcStep.step = s;
+  rtcStep.check = ~(STEP_MAGIC ^ s);
+}
+// First thing in setup(): pick up the step the previous run was in.
+static void stepBootCapture() {
+  if (rtcStep.magic == STEP_MAGIC && rtcStep.check == ~(STEP_MAGIC ^ rtcStep.step) && rtcStep.step < STEP_COUNT)
+    prevBootStep = (int8_t)rtcStep.step;
+  stepStore(STEP_BOOT);
+}
+static const char* prevStepName() { return prevBootStep >= 0 ? STEP_NAMES[prevBootStep] : nullptr; }
+
+// Marks the start of a step (feeds the watchdog); returns the step it replaces.
+static uint8_t stepSet(uint8_t s) {
+  uint8_t prev = bleStep;
+  bleStep = s;
+  bleStepAt = millis();
+  stepStore(s);
+  satAlive();
+  return prev;
+}
+
+// Limit per step before the guard aborts it (well under SAT_WDT_MS).
+static uint32_t stepLimitMs(uint8_t s) {
+  switch (s) {
+    case STEP_SCAN:     return SAT_SCAN_MS + 4000;
+    case STEP_CONNECT:  return SAT_CONNECT_TIMEOUT_MS + 4000;
+    case STEP_MTU: case STEP_SECURE: case STEP_DISCOVER: case STEP_SUBSCRIBE:
+    case STEP_HELLO: case STEP_WRITE:
+      return SAT_BLE_STEP_MS;
+    default:            return 0;  // loop / teardown (bounded) / boot: not guarded
+  }
+}
+static void bleGuardAbort(uint8_t s);   // mode-specific
 
 // ─── logging ────────────────────────────────────────────────────────────────
 static void logf(const char* fmt, ...) {
@@ -406,8 +469,17 @@ static void onNotify(NimBLERemoteCharacteristic*, uint8_t* data, size_t len, boo
   xStreamBufferSend(rxStream, data, len, 0);
 }
 
+static bool sendChunks(const uint8_t* data, size_t len);
+
 static bool sendRaw(const uint8_t* data, size_t len) {
   if (!client || !client->isConnected() || !rxChr) return false;
+  uint8_t prevStep = bleStep == STEP_LOOP ? stepSet(STEP_WRITE) : 0xFF;   // the hello keeps its own step
+  bool ok = sendChunks(data, len);
+  if (prevStep != 0xFF) stepSet(prevStep);
+  return ok;
+}
+
+static bool sendChunks(const uint8_t* data, size_t len) {
   size_t chunk = client->getMTU() > 3 ? client->getMTU() - 3 : 20;
   // Before auth: Write Request (with response): reliable, and NimBLE re-secures
   // on insufficient-encryption; an unencrypted Write Command would be dropped
@@ -448,40 +520,159 @@ static void scheduleRetry(uint32_t extra) {
 }
 
 static void teardown(const char* why) {
-  if (client && client->isConnected()) client->disconnect();
+  stepSet(STEP_TEARDOWN);
+  // disconnect() only starts the termination (isConnected() is false at once);
+  // wait for the stack to release the handle so the next connect() is not
+  // refused as "not disconnected". Bounded: the peer acks or the supervision
+  // timeout (≤ 6 s) ends it; after 3 s we go on regardless.
+  if (client && client->getConnHandle() != BLE_HS_CONN_HANDLE_NONE) client->disconnect();
   uint32_t t0 = millis();
-  while (client && client->isConnected() && millis() - t0 < 3000) delay(10);
+  while (client && client->getConnHandle() != BLE_HS_CONN_HANDLE_NONE && millis() - t0 < 3000) delay(10);
+  stepSet(STEP_LOOP);
   if (linkUp) logf("link down (%s)", why);
   linkUp = false;
   rxChr = nullptr;
   resetSession();
 }
 
+// ─── bond hygiene ───────────────────────────────────────────────────────────
+// The satellite keeps one bond: the car's. NimBLE-Arduino 2.5.2's NVS store
+// (ble_store_nvs.c ble_store_config_persist_*_secs) mirrors bond changes to NVS
+// by comparing entry *counts* only: a pairing that replaces the keys of a peer
+// it already has an entry for (same count) updates RAM but never NVS. The new
+// link works until the next reset, which restores the old LTK — the car then
+// sees "MIC failure" on every reconnect. bondNvsSync() catches that after each
+// secured connection and re-writes the entry so NVS holds the key in use.
+static uint8_t encFails = 0;     // consecutive encryption failures with a stored bond
+
+static String addrStr(const ble_addr_t& a) {
+  char b[18];
+  snprintf(b, sizeof b, "%02X:%02X:%02X:%02X:%02X:%02X", a.val[5], a.val[4], a.val[3], a.val[2], a.val[1], a.val[0]);
+  return String(b);
+}
+
+// Is this LTK stored in NVS for `a` under `prefix` (peer_sec / our_sec)?
+static bool nvsHasKey(const char* prefix, const ble_addr_t& a, const uint8_t* ltk) {
+  nvs_handle_t h;
+  if (nvs_open("nimble_bond", NVS_READONLY, &h) != ESP_OK) return false;
+  bool found = false;
+  for (int i = 1; i <= 8 && !found; i++) {
+    char key[16];
+    snprintf(key, sizeof key, "%s_%d", prefix, i);
+    ble_store_value_sec v;
+    size_t n = sizeof v;
+    if (nvs_get_blob(h, key, &v, &n) == ESP_OK && n == sizeof v && v.peer_addr.type == a.type &&
+        !memcmp(v.peer_addr.val, a.val, 6) && v.ltk_present && !memcmp(v.ltk, ltk, 16))
+      found = true;
+  }
+  nvs_close(h);
+  return found;
+}
+
+static void bondNvsSync(const ble_addr_t& a) {
+  ble_store_key_sec k = {};
+  k.peer_addr = a;
+  ble_store_value_sec peer, our;
+  bool hp = ble_store_read_peer_sec(&k, &peer) == 0 && peer.ltk_present;
+  bool ho = ble_store_read_our_sec(&k, &our) == 0 && our.ltk_present;
+  if (!hp && !ho) return;
+  bool okp = !hp || nvsHasKey("peer_sec", a, peer.ltk);
+  bool oko = !ho || nvsHasKey("our_sec", a, our.ltk);
+  if (okp && oko) return;
+  logf("bond %s: the key in use is not in NVS (NimBLE missed an in-place re-key): re-persisting",
+       addrStr(a).c_str());
+  ble_store_util_delete_peer(&a);
+  int ro = ho ? ble_store_write_our_sec(&our) : 0;
+  int rp = hp ? ble_store_write_peer_sec(&peer) : 0;
+  bool ok = (!hp || nvsHasKey("peer_sec", a, peer.ltk)) && (!ho || nvsHasKey("our_sec", a, our.ltk));
+  logf("bond %s re-persisted: %s (rc %d/%d)", addrStr(a).c_str(), ok ? "ok" : "FAILED", ro, rp);
+}
+
+static bool deleteBondOf(const NimBLEAddress& a) {
+  if (NimBLEDevice::deleteBond(a)) return true;
+  return ble_store_util_delete_peer(a.getBase()) == 0;   // host not enabled yet: store only
+}
+
+// Delete every bond except `keep` (nullptr = all).
+static void bondsKeepOnly(const NimBLEAddress* keep, const char* why) {
+  for (int i = NimBLEDevice::getNumBonds() - 1; i >= 0; i--) {
+    NimBLEAddress b = NimBLEDevice::getBondedAddress(i);
+    if (keep && b == *keep) continue;
+    logf("deleting bond %s (%s)", b.toString().c_str(), why);
+    deleteBondOf(b);
+  }
+}
+
+// Boot: more than one bond = leftovers (old bench peers, a laptop that played
+// the car with its address). Keep the provisioned car's, drop the rest.
+static void bondBootCheck() {
+  int n = NimBLEDevice::getNumBonds();
+  if (n <= 1) return;
+  if (strlen(PROV_CAR_ADDR)) {
+    NimBLEAddress car(std::string(PROV_CAR_ADDR), BLE_ADDR_PUBLIC);
+    bondsKeepOnly(&car, "more than one bond: keeping only the car's");
+  } else {
+    bondsKeepOnly(nullptr, "more than one bond and no provisioned car_addr");
+  }
+  logf("%d bond(s) left", NimBLEDevice::getNumBonds());
+}
+
+// Encryption with the stored bond failed. The car answers a stale LTK with a
+// MIC failure and drops the link, which the satellite sees as a supervision
+// timeout (err 520 = 0x208) rather than an error code; an LTK the car does
+// not have is "key missing" (0x206, NimBLE drops its bond itself). After
+// SAT_BOND_HEAL_FAILS such failures in a row the bond is deleted so the next
+// attempt pairs afresh (the car accepts that while its pairing window is open,
+// or during prius-bled's re-pair grant after it saw the same failures).
+static void bondEncFailed(const NimBLEAddress& a, int err) {
+  if (!NimBLEDevice::isBonded(a)) { encFails = 0; return; }
+  encFails++;
+  logf("encryption with the stored bond failed (err %d, %u/%u in a row)", err, (unsigned)encFails,
+       (unsigned)SAT_BOND_HEAL_FAILS);
+  if (encFails < SAT_BOND_HEAL_FAILS) return;
+  encFails = 0;
+  logf("bond with %s looks stale: deleting it; the next attempt pairs afresh (car pairing window or its "
+       "automatic re-pair grant)", a.toString().c_str());
+  deleteBondOf(a);
+}
+
 static bool connectCar() {
-  logf("connecting to %s (bonded: %s)", target.toString().c_str(), NimBLEDevice::isBonded(target) ? "yes" : "no");
+  bool bonded = NimBLEDevice::isBonded(target);
+  logf("connecting to %s (bonded: %s)", target.toString().c_str(), bonded ? "yes" : "no");
   disconnected = false;
   // Fast parameters for setup and the handshake; slowed down after auth.
   client->setConnectionParams(24, 40, 0, 400);  // 30–50 ms, 4 s supervision
+  stepSet(STEP_CONNECT);
   if (!client->connect(target, true, false, true)) {
     logf("connect failed (err %d)", client->getLastError());
     return false;
   }
-  satAlive();
+  stepSet(STEP_MTU);
   if (client->getMTU() < WANT_MTU) client->exchangeMTU();
   logf("ATT MTU %u", client->getMTU());
   // The car's characteristics are encrypt-only: secure the link up front. The
   // car accepts a *new* bond only while its pairing window is open.
+  stepSet(STEP_SECURE);
   if (!client->secureConnection()) {
-    logf("pairing/encryption failed (err %d): car pairing window closed, or bond lost on one side",
-         client->getLastError());
+    int err = client->getLastError();
+    logf("pairing/encryption failed (err %d): car pairing window closed, or bond lost on one side", err);
+    if (bonded) bondEncFailed(target, err);
     return false;
   }
-  satAlive();
+  encFails = 0;
+  {
+    NimBLEConnInfo ci = client->getConnInfo();
+    NimBLEAddress id = ci.getIdAddress();
+    bondNvsSync(*id.getBase());
+    if (NimBLEDevice::getNumBonds() > 1) bondsKeepOnly(&id, "keeping only the car's bond");
+  }
+  stepSet(STEP_DISCOVER);
   NimBLERemoteService* svc = client->getService(SERVICE_UUID);
   if (!svc) { logf("car service not found"); return false; }
   NimBLERemoteCharacteristic* tx = svc->getCharacteristic(TX_UUID);
   rxChr = svc->getCharacteristic(RX_UUID);
   if (!tx || !rxChr) { logf("TX/RX characteristic missing"); return false; }
+  stepSet(STEP_SUBSCRIBE);
   if (!tx->subscribe(true, onNotify, true)) { logf("subscribe to TX failed"); return false; }
   logf("subscribed to TX");
   resetSession();
@@ -489,9 +680,21 @@ static bool connectCar() {
   linkSince = millis();
   ledState = 1; ledShow();
   // prius-bled counts a central as a satellite link at its first RX write.
+  stepSet(STEP_HELLO);
   if (!sendRaw((const uint8_t*)"\n", 1)) { logf("hello write failed"); return false; }
+  stepSet(STEP_LOOP);
   logf("link up (hello written), waiting for the car's auth challenge");
   return true;
+}
+
+// Guard task: runs while the loop task is blocked in a step (see stepSet()).
+// The actions make the stack finish the loop's wait with an error through its
+// normal event path: cancel a pending connect, terminate a connection, end a
+// scan.
+static void bleGuardAbort(uint8_t s) {
+  if (s == STEP_SCAN) { NimBLEDevice::getScan()->stop(); return; }
+  if (s == STEP_CONNECT && !client->isConnected()) { client->cancelConnect(); return; }
+  if (client->getConnHandle() != BLE_HS_CONN_HANDLE_NONE) client->disconnect();
 }
 
 static void modeSetup() {
@@ -505,7 +708,11 @@ static void modeSetup() {
   client->setClientCallbacks(new ClientCb(), true);
   // The car advertises every 10–10.24 s with ACC off: an initiator only gets a
   // chance at the next ADV_IND, so the connect timeout must exceed that interval.
-  client->setConnectTimeout(15000);
+  client->setConnectTimeout(SAT_CONNECT_TIMEOUT_MS);
+  // No stack-internal retries after a 0x3e (connection failed to be
+  // established): connect() would block up to 3 x 15 s, past the watchdog.
+  // modeLoop's own retry (scan + backoff) takes over.
+  client->setConnectRetries(0);
 }
 
 // Non-blocking except for the scan burst and the connect sequence.
@@ -532,9 +739,10 @@ static void modeLoop() {
   logf("scanning %lu ms (%s) for %s%s%s", (unsigned long)SAT_SCAN_MS, SAT_ACTIVE_SCAN ? "active" : "passive",
        SERVICE_UUID, strlen(PROV_CAR_ADDR) ? " car_addr " : "", PROV_CAR_ADDR);
   NimBLEDevice::getScan()->clearResults();
+  stepSet(STEP_SCAN);
   NimBLEDevice::getScan()->getResults(SAT_SCAN_MS, false);
+  stepSet(STEP_LOOP);
   NimBLEDevice::getScan()->clearResults();
-  satAlive();
   static uint16_t misses = 0;
   if (!haveTarget) {
     // Car computer off or away: after a while scan less often (power).
@@ -628,6 +836,8 @@ static void modeSetup() {
   startAdvertising();
 }
 
+static void bleGuardAbort(uint8_t) {}   // beacon mode has no blocking steps
+
 static void modeLoop() {
   if (connEvent) {
     connEvent = false;
@@ -676,6 +886,23 @@ static bool carLinkLost() {
 #endif
 }
 
+static void bleGuardTask(void*) {
+  uint32_t abortedAt = 0;         // bleStepAt of the step instance already acted on
+  bool aborted = false;
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(500));
+    uint32_t at = bleStepAt;
+    uint8_t s = bleStep;
+    uint32_t limit = stepLimitMs(s);
+    if (!limit || millis() - at < limit || (aborted && abortedAt == at)) continue;
+    aborted = true;
+    abortedAt = at;
+    logf("BLE step '%s' stuck for %lu s: aborting it (watchdog %lu s)", STEP_NAMES[s],
+         (unsigned long)((millis() - at) / 1000), (unsigned long)(SAT_WDT_MS / 1000));
+    bleGuardAbort(s);
+  }
+}
+
 // ─── BLE bring-up ───────────────────────────────────────────────────────────
 static void linkSetup() {
   rxStream = xStreamBufferCreate(8192, 1);
@@ -699,5 +926,10 @@ static void linkSetup() {
   ownAddr.toUpperCase();
   logf("own BLE address %s (public), %d bond(s) in NVS, TX %d dBm", ownAddr.c_str(),
        NimBLEDevice::getNumBonds(), (int)SAT_BLE_TX_DBM);
+#if !SAT_MODE_BEACON
+  bondBootCheck();
+#endif
   modeSetup();
+  stepSet(STEP_LOOP);
+  xTaskCreate(bleGuardTask, "ble-guard", 3072, nullptr, 2, nullptr);
 }

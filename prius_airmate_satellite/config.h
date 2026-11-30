@@ -103,6 +103,23 @@
 #ifndef SAT_WDT_MS
 #define SAT_WDT_MS 30000
 #endif
+// BLE step guard (ble_link.h): a blocking BLE step (MTU exchange, pairing /
+// encryption, discovery, subscribe, a write with response) that has not
+// finished after SAT_BLE_STEP_MS is aborted by dropping the link; connect is
+// cancelled after SAT_CONNECT_TIMEOUT_MS + 4 s, a scan stopped after
+// SAT_SCAN_MS + 4 s. All well under SAT_WDT_MS, which stays as the safety net.
+#ifndef SAT_BLE_STEP_MS
+#define SAT_BLE_STEP_MS 10000
+#endif
+#ifndef SAT_CONNECT_TIMEOUT_MS   // > the car's 10.24 s advertising interval with ACC off
+#define SAT_CONNECT_TIMEOUT_MS 15000
+#endif
+// Encryption failures with the stored bond in a row before the satellite
+// deletes the bond and pairs afresh (a stale LTK shows up as the car dropping
+// the link with a MIC failure, seen here as err 520).
+#ifndef SAT_BOND_HEAL_FAILS
+#define SAT_BOND_HEAL_FAILS 2
+#endif
 // The keeper heart-beats the board for a stalled loop only while the loop has
 // shown progress within this time; after that the board's 30 s health check
 // takes over.
@@ -211,7 +228,7 @@
 #define SAT_ADV_MAX 1760
 #endif
 
-#define FW_VER "airmate-sat-0.4"
+#define FW_VER "airmate-sat-0.4.1"
 // Car-side UI manifest this firmware's telemetry and commands match
 // (manifest/airmate.v1.json); sent once per session as `ui`.
 #define SAT_UI_MANIFEST "airmate@1"

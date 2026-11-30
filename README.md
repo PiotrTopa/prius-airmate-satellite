@@ -137,7 +137,7 @@ more) and every 30 s. The first status of a session:
 ```json
 {"a":"status","up":1234,"board":true,"t":21.4,"sp":21.5,"th":true,"h":100,"fan":true,
  "usb":true,"mode":"L","op":"auto","age":0,"vin":24.3,"lls":"ok",
- "ver":"airmate-sat-0.4","ui":"airmate@1","rst":"power","llp":3}
+ "ver":"airmate-sat-0.4.1","ui":"airmate@1","rst":"power","llp":3}
 ```
 
 (`bfw` follows in the next status, about 2 s later, when it does not fit.)
@@ -173,7 +173,7 @@ at MTU 247), checked by `tests/host_test.cpp` for the longest value of every key
 | `ui` | car-side UI manifest this firmware matches, `airmate@1` (session-once, since 0.4), see [UI manifest](#ui-manifest) | |
 | `up` | satellite uptime, s | |
 | `lls` | outcome of the latest car link gap: `ok` (no action), `cooldown` (cooldown started, cut short by the car's return), `off` (action completed, heating off) | |
-| `rst` | reset reason of the satellite (`power`, `wdt`, `panic`, `brownout`, `sw`, `ext`, …); first status of each session only | |
+| `rst` | reset reason of the satellite (`power`, `wdt`, `panic`, `brownout`, `sw`, `ext`, …); after a watchdog or panic reset with the BLE step the satellite was in, e.g. `wdt@secure` (steps: `loop`, `scan`, `connect`, `mtu`, `secure`, `discover`, `subscribe`, `hello`, `write`, `teardown`, `boot`; since 0.4.1); first status of each session only (may come one status later when it does not fit) | |
 
 The board telemetry keys (`t` … `age`) are left out until the first valid status line has
 arrived.
@@ -246,9 +246,39 @@ key; the car falls back to the `airmate` cap for older firmware. Format and vers
 |---|---|---|
 | Board manual heater watchdog | 3 s without `?`/`P`/manual command in manual mode | heater request 0, `err` 0x10; after 10 s back to the thermostat, thermostat **off** |
 | Board ESP health check | 30 s without any valid command | thermostat, heater and USB off, fan after-run, `err` 0x40, display `ESP`; thermostat stays off when the ESP returns |
-| Satellite task watchdog | 30 s without progress of the main loop or the keeper task | ESP reset; the next session's first status carries `rst:"wdt"` |
+| BLE step guard | a blocking BLE step overruns its limit: scan 9 s, connect 19 s, MTU / pairing / discovery / subscribe / write with response 10 s (`SAT_BLE_STEP_MS`) | the step is aborted (connect cancelled, link dropped, scan stopped) and the normal retry runs; log `BLE step '…' stuck` |
+| Satellite task watchdog | 30 s without progress of the main loop or the keeper task | ESP reset (safety net: the step guard should act first); the next session's first status carries `rst:"wdt@<step>"` |
 | Satellite keeper task | main loop stalled (BLE scan / connect / Write Requests at the long interval) | sends `H0` if the car link was lost in manual mode; heart-beats the board only while the loop showed progress within 25 s, so a hung loop is not masked and the board's 30 s health check takes over |
 | Car link loss | 10 s (`SAT_LINK_LOSS_MS`, also from boot); at once in manual mode | `SAT_LINK_LOSS_ACTION` 3 (default): `A0`, heater 0 + fan on for 60 s, then `F0`, `L`; `lls` reports it |
+
+## Troubleshooting: BLE reconnect
+
+**Every reconnect fails after a satellite reset: car btmon shows LTK Request + Reply, then
+Encryption Change "MIC Failure (0x3d)"; the satellite logs `pairing/encryption failed (err
+520)`.** The two sides hold different keys for the same bond (the car replies with its LTK,
+the satellite encrypts with another; the car drops the link, which the satellite sees as a
+supervision timeout, 520 = 0x208). Cause found in NimBLE-Arduino 2.5.2: its NVS bond store
+mirrors changes to flash by comparing entry *counts*, so a pairing that re-keys a peer it
+already has an entry for (same count) updates RAM only; the link works until the next
+reset restores the old key. Since 0.4.1:
+
+- after each secured connection the satellite checks that the key in use is in NVS and
+  re-writes the entry if not (log `bond …: the key in use is not in NVS … re-persisting`);
+- after `SAT_BOND_HEAL_FAILS` (2) encryption failures in a row with a stored bond it deletes
+  that bond (log `bond with … looks stale: deleting it`) and the next attempt pairs afresh;
+- at boot it keeps only the provisioned car's bond (`deleting bond … (more than one bond …)`),
+  and after a successful pairing only the car's.
+
+Re-pairing needs the car to accept a new bond: its pairing window, or prius-bled's automatic
+re-pair grant (car repo docs/SATELLITES.md, "Bond self-heal"), which opens for an enrolled
+satellite after the same failures. Manual fallback on the car: `bluetoothctl remove
+<satellite address>` and open the pairing window.
+
+**`rst` is `wdt@<step>`.** The satellite was blocked in that BLE step for 30 s although the
+step guard should have aborted it after 10–19 s: the BLE controller or host stopped
+answering. Report it with the serial log; the guard's `BLE step '…' stuck` line shows
+whether it acted. `wdt@loop` means the main loop hung outside the BLE steps (or the keeper
+task did).
 
 ## Power
 

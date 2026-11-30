@@ -86,6 +86,13 @@ Notes for the backend:
   that do not fit one write follow in the next status). The backend replaces `telemetry`
   whole on each status, so all of them must be latched, e.g. in
   `backend/satellite_telemetry.py` `LATCHED_KEYS = ("rst", "ver", "llp", "bfw", "ui")`.
+- `rst` is a free-form string: since 0.4.1 a watchdog or panic reset carries the BLE step the
+  satellite was in, e.g. `wdt@secure` (README "Troubleshooting: BLE reconnect"). Show it as
+  text; do not match on the exact value.
+- BLE bonds: the car repo's prius-bled removes a stale bond of an enrolled satellite and
+  accepts its re-pairing for a short window (car docs/SATELLITES.md "Bond self-heal"); the
+  satellite deletes its own copy after two failed encryptions in a row. Both sides need it
+  only when the keys diverged; normal reconnects use the bond.
 - `ui` (`airmate@1`) names the UI manifest in `manifest/` ([manifest.md](manifest.md)); the
   car renders the heater card and records its history from it.
 - `err`, `man` and `btn` are left out at their default (0, false, 0); read an absent key as

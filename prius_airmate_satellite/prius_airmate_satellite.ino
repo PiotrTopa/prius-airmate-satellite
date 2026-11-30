@@ -140,6 +140,17 @@ static const char* resetReason() {
   }
 }
 
+// Reset reason for the status, with the BLE step the previous run was in when
+// it ended by watchdog or panic ("wdt@secure"; ble_link.h stepSet()).
+static const char* resetInfo() {
+  static char buf[24];
+  const char* r = resetReason();
+  const char* step = prevStepName();
+  if (step && (!strcmp(r, "wdt") || !strcmp(r, "panic"))) snprintf(buf, sizeof buf, "%s@%s", r, step);
+  else strlcpy(buf, r, sizeof buf);
+  return buf;
+}
+
 // Session-once status keys still to send (protocol.h ONCE_*): all of them at
 // each auth, `bfw` again when the board banner changes.
 static uint8_t oncePending = 0;
@@ -163,7 +174,7 @@ static void appFillStatus(JsonDocument& p) {
   once.ver = FW_VER;
   once.llp = SAT_LINK_LOSS_ACTION;
   once.bfw = boardFw;
-  once.rst = resetReason();
+  once.rst = resetInfo();
   once.ui = SAT_UI_MANIFEST;
   oncePending = buildStatus(p, satId, in, once, oncePending);
 }
@@ -295,7 +306,7 @@ static void watchdogSetup() {
   if (err == ESP_ERR_INVALID_STATE) err = esp_task_wdt_init(&cfg);
   esp_err_t add = esp_task_wdt_add(nullptr);   // the loop task (setup() runs in it)
   logf("task watchdog %lu s: %s / %s, last reset: %s", (unsigned long)(SAT_WDT_MS / 1000), esp_err_to_name(err),
-       esp_err_to_name(add), resetReason());
+       esp_err_to_name(add), resetInfo());
 }
 
 // ─── power ──────────────────────────────────────────────────────────────────
@@ -317,6 +328,7 @@ static void powerSetup() {
 }
 
 void setup() {
+  stepBootCapture();            // before anything overwrites the step the last run ended in
 #if SAT_LOG
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);     // USB log must never block the loop: with a host attached but not reading,

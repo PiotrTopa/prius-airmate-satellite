@@ -94,7 +94,7 @@ int main() {
   win.fresh = true; win.bs = &w; win.upS = 4294967; win.ageS = 4294967; win.man = true; win.btn = 15;
   win.vin = 67.2f; win.lls = "cooldown";
   StatusOnce once;
-  once.ver = "airmate-sat-0.4"; once.llp = 3; once.bfw = "airmate fw 1.0.0-rc12"; once.rst = "brownout"; once.ui = "airmate@1";
+  once.ver = "airmate-sat-0.4.1"; once.llp = 3; once.bfw = "airmate fw 1.0.0-rc12"; once.rst = "panic@subscribe"; once.ui = "airmate@1";
   size_t worstCore = 0, worstAny = 0;
   for (int32_t id : {300, 499, 99999}) {
     for (uint8_t pend : {(uint8_t)0, (uint8_t)ONCE_ALL}) {
@@ -117,12 +117,12 @@ int main() {
     // in the second status); defaults left out
     BoardStatus t; t.valid = true; t.t10 = 214; t.s10 = 215; t.a = 1; t.h = 0; t.m = 'L';
     StatusIn tin; tin.fresh = true; tin.bs = &t; tin.upS = 86400; tin.ageS = 0; tin.vin = 24.3f;
-    StatusOnce o; o.ver = "airmate-sat-0.4"; o.llp = 3; o.bfw = "airmate fw 1.0"; o.rst = "power"; o.ui = "airmate@1";
+    StatusOnce o; o.ver = "airmate-sat-0.4.1"; o.llp = 3; o.bfw = "airmate fw 1.0"; o.rst = "power"; o.ui = "airmate@1";
     JsonDocument d; d["a"] = "status";
     uint8_t left = buildStatus(d, 300, tin, o, ONCE_ALL);
     printf("typical first status: %zu bytes incl. newline (%s)\n", statusWireBytes(300, d), left ? "bfw deferred" : "all once-keys");
     CHECK(statusWireBytes(300, d) <= SAT_STATUS_MAX_BYTES);
-    CHECK((left & ~ONCE_BFW) == 0 && d["ver"] == "airmate-sat-0.4" && d["rst"] == "power" && d["llp"] == 3);
+    CHECK((left & ~ONCE_BFW) == 0 && d["ver"] == "airmate-sat-0.4.1" && d["rst"] == "power" && d["llp"] == 3);
     CHECK(d["ui"] == "airmate@1");
     CHECK(((left & ONCE_BFW) != 0) == d["bfw"].isNull());
     if (left) {                                    // the second status carries bfw
@@ -137,11 +137,11 @@ int main() {
     // bfw unknown: not sent and not left pending
     StatusOnce o2 = o; o2.bfw = "";
     JsonDocument d3; d3["a"] = "status";
-    CHECK(buildStatus(d3, 300, tin, o2, ONCE_ALL) == 0 && d3["bfw"].isNull() && d3["ver"] == "airmate-sat-0.4");
+    CHECK(buildStatus(d3, 300, tin, o2, ONCE_ALL) == 0 && d3["bfw"].isNull() && d3["ver"] == "airmate-sat-0.4.1");
     // no manifest id: `ui` not sent and not left pending
     StatusOnce o3 = o; o3.ui = "";
     JsonDocument d5; d5["a"] = "status";
-    CHECK(buildStatus(d5, 300, tin, o3, ONCE_ALL) == 0 && d5["ui"].isNull() && d5["ver"] == "airmate-sat-0.4");
+    CHECK(buildStatus(d5, 300, tin, o3, ONCE_ALL) == 0 && d5["ui"].isNull() && d5["ver"] == "airmate-sat-0.4.1");
     // no valid board line yet: board keys left out
     BoardStatus none;
     tin.bs = &none; tin.fresh = false;
