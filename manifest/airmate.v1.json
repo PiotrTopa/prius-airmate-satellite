@@ -24,7 +24,8 @@
     ],
     "controls": [
       "mode",
-      "setpoint"
+      "setpoint",
+      "usb"
     ]
   },
   "advanced_warning": "Manual mode drives the heater directly and bypasses the thermostat. The board still applies its own limits (over-temperature and NTC latches, heater and ESP watchdogs), and the satellite ends manual mode when the car link drops. Custom display text also puts the board in manual mode (text \"auto\" hands the display back). Use Auto to hand back.",
