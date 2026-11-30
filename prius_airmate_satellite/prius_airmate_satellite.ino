@@ -164,6 +164,7 @@ static void appFillStatus(JsonDocument& p) {
   once.llp = SAT_LINK_LOSS_ACTION;
   once.bfw = boardFw;
   once.rst = resetReason();
+  once.ui = SAT_UI_MANIFEST;
   oncePending = buildStatus(p, satId, in, once, oncePending);
 }
 

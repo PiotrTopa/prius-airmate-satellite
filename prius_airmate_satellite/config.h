@@ -211,4 +211,7 @@
 #define SAT_ADV_MAX 1760
 #endif
 
-#define FW_VER "airmate-sat-0.3"
+#define FW_VER "airmate-sat-0.4"
+// Car-side UI manifest this firmware's telemetry and commands match
+// (manifest/airmate.v1.json); sent once per session as `ui`.
+#define SAT_UI_MANIFEST "airmate@1"

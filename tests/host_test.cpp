@@ -94,7 +94,7 @@ int main() {
   win.fresh = true; win.bs = &w; win.upS = 4294967; win.ageS = 4294967; win.man = true; win.btn = 15;
   win.vin = 67.2f; win.lls = "cooldown";
   StatusOnce once;
-  once.ver = "airmate-sat-0.3"; once.llp = 3; once.bfw = "airmate fw 1.0.0-rc12"; once.rst = "brownout";
+  once.ver = "airmate-sat-0.4"; once.llp = 3; once.bfw = "airmate fw 1.0.0-rc12"; once.rst = "brownout"; once.ui = "airmate@1";
   size_t worstCore = 0, worstAny = 0;
   for (int32_t id : {300, 499, 99999}) {
     for (uint8_t pend : {(uint8_t)0, (uint8_t)ONCE_ALL}) {
@@ -113,23 +113,35 @@ int main() {
   printf("worst-case status without once-keys (id 499): %zu bytes incl. newline (limit %d)\n", worstCore, SAT_STATUS_MAX_BYTES);
   CHECK(worstCore <= SAT_STATUS_MAX_BYTES);
   {
-    // a typical first status: every once-key fits at once; defaults left out
+    // a typical first status: ver, ui, rst and llp fit at once (bfw may follow
+    // in the second status); defaults left out
     BoardStatus t; t.valid = true; t.t10 = 214; t.s10 = 215; t.a = 1; t.h = 0; t.m = 'L';
     StatusIn tin; tin.fresh = true; tin.bs = &t; tin.upS = 86400; tin.ageS = 0; tin.vin = 24.3f;
-    StatusOnce o; o.ver = "airmate-sat-0.3"; o.llp = 3; o.bfw = "airmate fw 1.0"; o.rst = "power";
+    StatusOnce o; o.ver = "airmate-sat-0.4"; o.llp = 3; o.bfw = "airmate fw 1.0"; o.rst = "power"; o.ui = "airmate@1";
     JsonDocument d; d["a"] = "status";
     uint8_t left = buildStatus(d, 300, tin, o, ONCE_ALL);
-    printf("typical first status: %zu bytes incl. newline\n", statusWireBytes(300, d));
-    CHECK(left == 0 && d["ver"] == "airmate-sat-0.3" && d["rst"] == "power" && d["llp"] == 3 && d["bfw"] == "airmate fw 1.0");
+    printf("typical first status: %zu bytes incl. newline (%s)\n", statusWireBytes(300, d), left ? "bfw deferred" : "all once-keys");
+    CHECK(statusWireBytes(300, d) <= SAT_STATUS_MAX_BYTES);
+    CHECK((left & ~ONCE_BFW) == 0 && d["ver"] == "airmate-sat-0.4" && d["rst"] == "power" && d["llp"] == 3);
+    CHECK(d["ui"] == "airmate@1");
+    CHECK(((left & ONCE_BFW) != 0) == d["bfw"].isNull());
+    if (left) {                                    // the second status carries bfw
+      JsonDocument dn; dn["a"] = "status";
+      CHECK(buildStatus(dn, 300, tin, o, left) == 0 && dn["bfw"] == "airmate fw 1.0" && dn["ver"].isNull());
+    }
     CHECK(d["err"].isNull() && d["man"].isNull() && d["btn"].isNull());
     CHECK(d["th"] == true && d["fan"] == false && d["usb"] == false && d["mode"] == "L" && d["op"] == "auto");
     // later status: no once-keys
     JsonDocument d2; d2["a"] = "status";
-    CHECK(buildStatus(d2, 300, tin, o, 0) == 0 && d2["ver"].isNull() && d2["rst"].isNull() && d2["llp"].isNull() && d2["bfw"].isNull());
+    CHECK(buildStatus(d2, 300, tin, o, 0) == 0 && d2["ver"].isNull() && d2["rst"].isNull() && d2["llp"].isNull() && d2["bfw"].isNull() && d2["ui"].isNull());
     // bfw unknown: not sent and not left pending
     StatusOnce o2 = o; o2.bfw = "";
     JsonDocument d3; d3["a"] = "status";
-    CHECK(buildStatus(d3, 300, tin, o2, ONCE_ALL) == 0 && d3["bfw"].isNull() && d3["ver"] == "airmate-sat-0.3");
+    CHECK(buildStatus(d3, 300, tin, o2, ONCE_ALL) == 0 && d3["bfw"].isNull() && d3["ver"] == "airmate-sat-0.4");
+    // no manifest id: `ui` not sent and not left pending
+    StatusOnce o3 = o; o3.ui = "";
+    JsonDocument d5; d5["a"] = "status";
+    CHECK(buildStatus(d5, 300, tin, o3, ONCE_ALL) == 0 && d5["ui"].isNull() && d5["ver"] == "airmate-sat-0.4");
     // no valid board line yet: board keys left out
     BoardStatus none;
     tin.bs = &none; tin.fresh = false;
@@ -138,20 +150,22 @@ int main() {
     CHECK(d4["board"] == false && d4["t"].isNull() && d4["op"].isNull() && !d4["vin"].isNull());
   }
   {
-    // once-keys that do not fit stay pending, in order ver, rst, llp, bfw
+    // once-keys that do not fit stay pending, in order ver, ui, rst, llp, bfw
     JsonDocument d; d["a"] = "status";
     uint8_t left = buildStatus(d, 499, win, once, ONCE_ALL);
     CHECK(statusWireBytes(499, d) <= SAT_STATUS_MAX_BYTES);
     CHECK(left != 0);                              // the worst case cannot carry them all
-    for (uint8_t bit : {ONCE_VER, ONCE_RST, ONCE_LLP, ONCE_BFW}) {
-      const char* k = bit == ONCE_VER ? "ver" : bit == ONCE_RST ? "rst" : bit == ONCE_LLP ? "llp" : "bfw";
-      CHECK(((left & bit) != 0) == d[k].isNull());
-    }
-    // the next (smaller) status carries the rest
+    for (uint8_t bit : ONCE_ORDER) CHECK(((left & bit) != 0) == d[onceKey(bit)].isNull());
+    // the next (smaller) statuses carry the rest, at most two more
     StatusIn small = win; small.btn = 0; small.man = false; small.ageS = 0; small.upS = 3600; w.e = 0;
-    JsonDocument d2; d2["a"] = "status";
-    CHECK(buildStatus(d2, 499, small, once, left) == 0);
-    CHECK(statusWireBytes(499, d2) <= SAT_STATUS_MAX_BYTES);
+    int extra = 0;
+    while (left && extra < 3) {
+      JsonDocument d2; d2["a"] = "status";
+      left = buildStatus(d2, 499, small, once, left);
+      CHECK(statusWireBytes(499, d2) <= SAT_STATUS_MAX_BYTES);
+      extra++;
+    }
+    CHECK(left == 0 && extra <= 2);
   }
 
   // ── car command queue ──

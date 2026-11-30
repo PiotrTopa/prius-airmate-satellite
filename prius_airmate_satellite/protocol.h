@@ -248,9 +248,10 @@ static PlanResult planCommand(const char* a, JsonObjectConst d, bool manual, Cmd
 // of headroom below 244 after the newline). To get there:
 //  - keys at their default are left out: `err` 0, `man` false, `btn` 0
 //    (an absent key means exactly that value),
-//  - `ver`, `llp`, `bfw` and `rst` are session-once keys: sent in the first
-//    status of a session (and `bfw` again when the board banner changes); the
-//    car latches them. If they do not all fit, the rest go in the next status.
+//  - `ver`, `ui`, `rst`, `llp` and `bfw` are session-once keys: sent in the
+//    first status of a session (and `bfw` again when the board banner
+//    changes); the car latches them. If they do not all fit, the rest go in
+//    the next status. `ui` names the car-side UI manifest (manifest/README).
 #ifndef SAT_STATUS_MAX_BYTES
 #define SAT_STATUS_MAX_BYTES 240
 #endif
@@ -270,8 +271,20 @@ struct StatusOnce {
   int llp = 0;
   const char* bfw = "";           // "" = not known yet (never sent)
   const char* rst = "";
+  const char* ui = "";            // UI manifest id, e.g. "airmate@1" ("" = not sent)
 };
-enum : uint8_t { ONCE_VER = 1, ONCE_RST = 2, ONCE_LLP = 4, ONCE_BFW = 8, ONCE_ALL = 15 };
+enum : uint8_t { ONCE_VER = 1, ONCE_RST = 2, ONCE_LLP = 4, ONCE_BFW = 8, ONCE_UI = 16, ONCE_ALL = 31 };
+// Order in which pending session-once keys are tried.
+static const uint8_t ONCE_ORDER[] = {ONCE_VER, ONCE_UI, ONCE_RST, ONCE_LLP, ONCE_BFW};
+static const char* onceKey(uint8_t bit) {
+  switch (bit) {
+    case ONCE_VER: return "ver";
+    case ONCE_UI: return "ui";
+    case ONCE_RST: return "rst";
+    case ONCE_LLP: return "llp";
+    default: return "bfw";
+  }
+}
 
 // Bytes of `{"id":<id>,"d":<p>}` plus the trailing newline.
 static size_t statusWireBytes(int32_t id, const JsonDocument& p) {
@@ -283,7 +296,7 @@ static size_t statusWireBytes(int32_t id, const JsonDocument& p) {
 
 // Fills `p` (which already holds "a":"status") with the core keys, the
 // non-default keys and as many pending session-once keys (in the order ver,
-// rst, llp, bfw) as fit in maxBytes. Returns the once-keys still pending.
+// ui, rst, llp, bfw) as fit in maxBytes. Returns the once-keys still pending.
 static uint8_t buildStatus(JsonDocument& p, int32_t id, const StatusIn& in, const StatusOnce& once,
                            uint8_t pending, size_t maxBytes = SAT_STATUS_MAX_BYTES) {
   p["up"] = in.upS;
@@ -307,11 +320,12 @@ static uint8_t buildStatus(JsonDocument& p, int32_t id, const StatusIn& in, cons
   p["vin"] = in.vin;
   p["lls"] = in.lls;
   if (!once.bfw || !once.bfw[0]) pending &= ~ONCE_BFW;   // nothing to send (yet)
-  for (uint8_t bit = ONCE_VER; bit <= ONCE_BFW; bit <<= 1) {
+  if (!once.ui || !once.ui[0]) pending &= ~ONCE_UI;
+  for (uint8_t bit : ONCE_ORDER) {
     if (!(pending & bit)) continue;
-    const char* key = bit == ONCE_VER ? "ver" : bit == ONCE_RST ? "rst" : bit == ONCE_LLP ? "llp" : "bfw";
+    const char* key = onceKey(bit);
     if (bit == ONCE_LLP) p[key] = once.llp;
-    else p[key] = bit == ONCE_VER ? once.ver : bit == ONCE_RST ? once.rst : once.bfw;
+    else p[key] = bit == ONCE_VER ? once.ver : bit == ONCE_UI ? once.ui : bit == ONCE_RST ? once.rst : once.bfw;
     if (statusWireBytes(id, p) > maxBytes) { p.remove(key); continue; }
     pending &= ~bit;
   }
