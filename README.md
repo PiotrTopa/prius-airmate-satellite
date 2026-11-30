@@ -137,16 +137,18 @@ more) and every 30 s. The first status of a session:
 ```json
 {"a":"status","up":1234,"board":true,"t":21.4,"sp":21.5,"th":true,"h":100,"fan":true,
  "usb":true,"mode":"L","op":"auto","age":0,"vin":24.3,"lls":"ok",
- "ver":"airmate-sat-0.3","rst":"power","llp":3,"bfw":"airmate fw 1.0"}
+ "ver":"airmate-sat-0.4","ui":"airmate@1","rst":"power","llp":3}
 ```
+
+(`bfw` follows in the next status, about 2 s later, when it does not fit.)
 
 Every status fits one BLE write (≤ 240 bytes with the envelope and newline; 244 bytes fit
 at MTU 247), checked by `tests/host_test.cpp` for the longest value of every key:
 - `err`, `man` and `btn` are left out at their default (0, false, 0). An absent key means
   that value.
-- `ver`, `rst`, `llp` and `bfw` are session-once keys: they come in the first status after
-  auth (`bfw` also when the board banner changes), and the car keeps them. Any that do not
-  fit go in the next status, about 2 s later.
+- `ver`, `ui`, `rst`, `llp` and `bfw` are session-once keys: they come in the first status
+  after auth (`bfw` also when the board banner changes), and the car keeps them. Any that do
+  not fit go in the next status, about 2 s later (tried in the order ver, ui, rst, llp, bfw).
 - The other keys are in every status (the `t` … `age` board keys once a valid board status
   line has arrived).
 
@@ -168,6 +170,7 @@ at MTU 247), checked by `tests/host_test.cpp` for the longest value of every key
 | `vin` | supply voltage at GPIO1, V | |
 | `llp` | the compiled `SAT_LINK_LOSS_ACTION` (session-once) | |
 | `ver` | satellite firmware version (session-once) | |
+| `ui` | car-side UI manifest this firmware matches, `airmate@1` (session-once, since 0.4), see [UI manifest](#ui-manifest) | |
 | `up` | satellite uptime, s | |
 | `lls` | outcome of the latest car link gap: `ok` (no action), `cooldown` (cooldown started, cut short by the car's return), `off` (action completed, heating off) | |
 | `rst` | reset reason of the satellite (`power`, `wdt`, `panic`, `brownout`, `sw`, `ext`, …); first status of each session only | |
@@ -226,6 +229,17 @@ The car can send these today with the REST command
 telemetry, the car side needs changes, listed in
 [docs/car-integration.md](docs/car-integration.md).
 
+## UI manifest
+
+[`manifest/airmate.v1.json`](manifest/airmate.v1.json) tells the car computer how to show,
+chart and control the heater: every telemetry key with label, unit, kind and whether it goes
+into the car's history, and every control mapped onto an `airmate_*` car command. The car
+vendors it (`tools/sync_satellite_manifests.py --from <this repo>` in the car repo), validates
+it against [`manifest/schema.json`](manifest/schema.json) (generic, for any satellite) and
+renders the heater card from it. The firmware names the manifest in the session-once `ui`
+key; the car falls back to the `airmate` cap for older firmware. Format and versioning rules:
+[docs/manifest.md](docs/manifest.md).
+
 ## Watchdogs
 
 | Layer | Trips after | Effect |
@@ -256,10 +270,13 @@ prius_airmate_satellite/
                                 status payload builder, car command queue
   ble_link.h                    BLE link + Ed25519 auth (from the car repo's reference satellite)
   provision.example.h           placeholder keys (the real provision.h is git-ignored)
+manifest/airmate.v1.json        car-side UI manifest (metrics, history, controls)
+manifest/schema.json            JSON Schema for satellite UI manifests
 tools/blob2header.py            prius-satkey blob → provision.h (from the reference satellite)
 tests/host_test.cpp             host test of protocol.h: parser, command plans, status size, command queue
 docs/power.md                   current budget, LDO
 docs/car-integration.md         car-side changes needed to show/control the heater
+docs/manifest.md                UI manifest format and versioning
 ```
 
 ## Licence

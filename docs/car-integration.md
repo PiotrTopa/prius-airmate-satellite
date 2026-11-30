@@ -81,11 +81,13 @@ The firmware validates again and nacks bad requests.
 Notes for the backend:
 - `btn` is a per-status event mask (1 power, 2 purifier, 4 up, 8 down), not a state. A
   status with `btn != 0` should be turned into events, not just stored.
-- `ver`, `rst`, `llp` and `bfw` are session-once keys (since 0.3): they come in the first
-  status after auth (`bfw` also when the board banner changes; any that do not fit one write
-  follow in the next status). The backend replaces `telemetry` whole on each status, so all
-  four must be latched, e.g. in `backend/satellite_telemetry.py`
-  `LATCHED_KEYS = ("rst", "ver", "llp", "bfw")`.
+- `ver`, `rst`, `llp` and `bfw` are session-once keys (since 0.3), `ui` too (since 0.4):
+  they come in the first status after auth (`bfw` also when the board banner changes; any
+  that do not fit one write follow in the next status). The backend replaces `telemetry`
+  whole on each status, so all of them must be latched, e.g. in
+  `backend/satellite_telemetry.py` `LATCHED_KEYS = ("rst", "ver", "llp", "bfw", "ui")`.
+- `ui` (`airmate@1`) names the UI manifest in `manifest/` ([manifest.md](manifest.md)); the
+  car renders the heater card and records its history from it.
 - `err`, `man` and `btn` are left out at their default (0, false, 0); read an absent key as
   that value. Do not latch them.
 - Manual mode (`op == "manual"`, `man == true`) ends by itself when the link drops (the

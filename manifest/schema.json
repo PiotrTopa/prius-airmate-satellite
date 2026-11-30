@@ -1,0 +1,173 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/PiotrTopa/prius-airmate-satellite/manifest/schema.json",
+  "title": "Prius satellite UI manifest (format 1)",
+  "description": "Declarative description of a satellite's telemetry keys and controls, so the car computer can show, chart and control any satellite without satellite-specific UI code. See manifest/README.md (docs/manifest.md).",
+  "type": "object",
+  "required": ["format", "id", "version", "title", "metrics"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "format": { "const": 1, "description": "Manifest format version (this schema)." },
+    "id": { "$ref": "#/$defs/slug", "description": "Manifest id; the satellite announces `<id>@<version>` in its session-once `ui` key." },
+    "version": { "type": "integer", "minimum": 1, "description": "Bumped on any incompatible change of keys or commands." },
+    "title": { "type": "string", "minLength": 1, "maxLength": 40 },
+    "icon": { "type": "string", "maxLength": 32, "description": "Icon hint (generic word: heater, fan, light, sensor, relay, ...)." },
+    "description": { "type": "string", "maxLength": 400 },
+    "match_caps": {
+      "type": "array", "items": { "$ref": "#/$defs/slug" }, "uniqueItems": true,
+      "description": "Fallback: a node without a `ui` key gets this manifest when its certificate carries one of these caps."
+    },
+    "stale_after_s": { "type": "number", "minimum": 1, "description": "Telemetry older than this is shown as stale." },
+    "health": {
+      "type": "object", "additionalProperties": false, "required": ["key"],
+      "description": "A bool metric that must be true for the readings to count as live.",
+      "properties": { "key": { "$ref": "#/$defs/key" }, "missing": { "type": "string", "maxLength": 40 } }
+    },
+    "overview": {
+      "type": "object", "additionalProperties": false,
+      "description": "What the compact card on the Overview page shows.",
+      "properties": {
+        "hero": { "$ref": "#/$defs/key", "description": "Big readout." },
+        "state": { "$ref": "#/$defs/key", "description": "Enum metric shown as the state chip." },
+        "charts": { "type": "array", "items": { "$ref": "#/$defs/key" }, "maxItems": 4, "description": "History metrics charted on the card." },
+        "controls": { "type": "array", "items": { "$ref": "#/$defs/slug" }, "description": "Control ids shown on the Overview card." }
+      }
+    },
+    "advanced_warning": { "type": "string", "maxLength": 800, "description": "Shown above the advanced controls." },
+    "metrics": { "type": "array", "minItems": 1, "maxItems": 48, "items": { "$ref": "#/$defs/metric" } },
+    "notes": { "type": "array", "items": { "$ref": "#/$defs/note" } },
+    "controls": { "type": "array", "items": { "$ref": "#/$defs/control" } }
+  },
+  "$defs": {
+    "slug": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$" },
+    "key": { "type": "string", "pattern": "^[A-Za-z0-9_]{1,32}$", "description": "Telemetry key of the satellite's status payload." },
+    "tone": { "enum": ["green", "amber", "red", "cyan", "violet", "dim"] },
+    "option": {
+      "type": "object", "additionalProperties": false, "required": ["value"],
+      "properties": {
+        "value": { "type": ["string", "number", "boolean"] },
+        "label": { "type": "string", "maxLength": 32 },
+        "tone": { "$ref": "#/$defs/tone" }
+      }
+    },
+    "metric": {
+      "type": "object", "additionalProperties": false, "required": ["key", "label", "kind"],
+      "properties": {
+        "key": { "$ref": "#/$defs/key" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "unit": { "type": "string", "maxLength": 12 },
+        "kind": { "enum": ["number", "bool", "enum", "bitmask", "text"] },
+        "decimals": { "type": "integer", "minimum": 0, "maximum": 6 },
+        "scale": { "type": "number", "description": "Displayed/recorded value = raw × scale (default 1)." },
+        "default": { "description": "Value of an absent key (the satellite leaves defaults out)." },
+        "options": { "type": "array", "items": { "$ref": "#/$defs/option" }, "description": "kind enum: known values; history stores the option index." },
+        "bits": {
+          "type": "array", "description": "kind bitmask: labelled bits.",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["bit", "label"],
+            "properties": { "bit": { "type": "integer", "minimum": 1 }, "label": { "type": "string", "maxLength": 32 } }
+          }
+        },
+        "labels": {
+          "type": "object", "additionalProperties": false, "description": "kind bool: words for true/false.",
+          "properties": { "true": { "type": "string" }, "false": { "type": "string" } }
+        },
+        "history": { "type": "boolean", "description": "Record into the car's metrics history (not for kind text)." },
+        "chart": {
+          "type": "object", "additionalProperties": false,
+          "properties": { "min": { "type": "number" }, "max": { "type": "number" } }
+        },
+        "warn": {
+          "type": "object", "additionalProperties": false, "description": "kind number: amber outside [below, above].",
+          "properties": { "below": { "type": "number" }, "above": { "type": "number" } }
+        },
+        "tone": { "$ref": "#/$defs/tone", "description": "Tone of a set bitmask / true bool." },
+        "primary": { "type": "boolean", "description": "Shown on the Overview card." },
+        "display": { "enum": ["value", "meter", "duration"] },
+        "group": { "enum": ["main", "details", "info"], "description": "Section on the full card (default main)." }
+      },
+      "allOf": [
+        { "if": { "properties": { "kind": { "const": "enum" } } }, "then": { "required": ["options"] } },
+        { "if": { "properties": { "kind": { "const": "bitmask" } } }, "then": { "required": ["bits"] } },
+        { "if": { "properties": { "kind": { "const": "text" } } }, "then": { "properties": { "history": { "const": false } } } }
+      ]
+    },
+    "condition": {
+      "type": "object", "additionalProperties": false,
+      "description": "{key, eq|ne|mask|truthy} or {all: [...]} / {any: [...]}.",
+      "properties": {
+        "key": { "$ref": "#/$defs/key" },
+        "eq": { "type": ["string", "number", "boolean"] },
+        "ne": { "type": ["string", "number", "boolean"] },
+        "mask": { "type": "integer", "minimum": 1 },
+        "truthy": { "type": "boolean" },
+        "all": { "type": "array", "items": { "$ref": "#/$defs/condition" } },
+        "any": { "type": "array", "items": { "$ref": "#/$defs/condition" } }
+      }
+    },
+    "note": {
+      "type": "object", "additionalProperties": false, "required": ["when", "text"],
+      "properties": {
+        "when": { "$ref": "#/$defs/condition" },
+        "text": { "type": "string", "maxLength": 300 },
+        "tone": { "$ref": "#/$defs/tone" }
+      }
+    },
+    "field": {
+      "type": "object", "additionalProperties": false, "required": ["id", "label", "type"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slug" },
+        "label": { "type": "string", "maxLength": 32 },
+        "type": { "enum": ["switch", "enum", "number", "text"] },
+        "unit": { "type": "string", "maxLength": 12 },
+        "min": { "type": "number" },
+        "max": { "type": "number" },
+        "step": { "type": "number", "exclusiveMinimum": 0 },
+        "decimals": { "type": "integer", "minimum": 0, "maximum": 6 },
+        "options": { "type": "array", "items": { "$ref": "#/$defs/option" } },
+        "max_length": { "type": "integer", "minimum": 1, "maximum": 128 },
+        "pattern": { "type": "string" },
+        "placeholder": { "type": "string", "maxLength": 16 },
+        "input": { "enum": ["stepper", "slider", "select"] },
+        "default": {}
+      }
+    },
+    "command": {
+      "type": "object", "additionalProperties": false, "required": ["name"],
+      "description": "A car REST command (POST /api/v1/commands/<name>). Param values may be the placeholders \"$sat_id\", \"$value\" (the control's value) or \"$field.<id>\"; a placeholder that resolves to null or \"\" drops the param.",
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" },
+        "params": { "type": "object" }
+      }
+    },
+    "control": {
+      "type": "object", "additionalProperties": false, "required": ["id", "label", "type", "command"],
+      "properties": {
+        "id": { "$ref": "#/$defs/slug" },
+        "label": { "type": "string", "maxLength": 32 },
+        "type": { "enum": ["switch", "enum", "number", "button"] },
+        "value": { "$ref": "#/$defs/key", "description": "Metric holding the current value (switch, enum, number)." },
+        "unit": { "type": "string", "maxLength": 12 },
+        "min": { "type": "number" },
+        "max": { "type": "number" },
+        "step": { "type": "number", "exclusiveMinimum": 0 },
+        "decimals": { "type": "integer", "minimum": 0, "maximum": 6 },
+        "default": {},
+        "options": { "type": "array", "items": { "$ref": "#/$defs/option" } },
+        "fields": { "type": "array", "items": { "$ref": "#/$defs/field" }, "description": "button: inputs collected before sending." },
+        "advanced": { "type": "boolean", "description": "Hidden behind the Advanced toggle with advanced_warning." },
+        "confirm": { "type": "string", "maxLength": 200, "description": "Ask before sending." },
+        "hint": { "type": "string", "maxLength": 200 },
+        "tone": { "$ref": "#/$defs/tone" },
+        "icon": { "type": "string", "maxLength": 32 },
+        "placement": { "enum": ["body", "header"] },
+        "command": { "$ref": "#/$defs/command" }
+      },
+      "allOf": [
+        { "if": { "properties": { "type": { "const": "enum" } } }, "then": { "required": ["options"] } },
+        { "if": { "properties": { "type": { "const": "number" } } }, "then": { "required": ["min", "max"] } }
+      ]
+    }
+  }
+}
