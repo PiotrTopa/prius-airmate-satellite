@@ -70,7 +70,7 @@
     { "key": "up", "label": "Uptime", "unit": "s", "kind": "number", "decimals": 0, "group": "details", "display": "duration" },
     { "key": "bfw", "label": "Board firmware", "kind": "text", "group": "info" },
     { "key": "ver", "label": "Satellite firmware", "kind": "text", "group": "info" },
-    { "key": "rst", "label": "Reset reason", "kind": "text", "group": "info" }
+    { "key": "rst", "label": "Reset reason", "kind": "text", "group": "details" }
   ],
   "notes": [
     { "when": { "key": "err", "mask": 64 }, "tone": "amber",
