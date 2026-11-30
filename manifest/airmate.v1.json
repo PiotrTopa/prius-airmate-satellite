@@ -6,117 +6,520 @@
   "title": "Heater",
   "icon": "heater",
   "description": "Anycubic heater / purifier board (openairmate) behind an ESP32-C6 BLE satellite.",
-  "match_caps": ["airmate"],
+  "match_caps": [
+    "airmate"
+  ],
   "stale_after_s": 75,
-  "health": { "key": "board", "missing": "board missing" },
+  "health": {
+    "key": "board",
+    "missing": "board missing"
+  },
   "overview": {
     "hero": "t",
     "state": "op",
-    "charts": ["t", "h"],
-    "controls": ["mode", "setpoint"]
+    "charts": [
+      "t",
+      "h",
+      "vin"
+    ],
+    "controls": [
+      "mode",
+      "setpoint"
+    ]
   },
   "advanced_warning": "Manual mode drives the heater directly and bypasses the thermostat. The board still applies its own limits (over-temperature and NTC latches, heater and ESP watchdogs), and the satellite ends manual mode when the car link drops. Custom display text also puts the board in manual mode (text \"auto\" hands the display back). Use Auto to hand back.",
   "metrics": [
-    { "key": "t", "label": "Temperature", "unit": "°C", "kind": "number", "decimals": 1,
-      "history": true, "chart": { "min": -10, "max": 45 }, "primary": true },
-    { "key": "sp", "label": "Set-point", "unit": "°C", "kind": "number", "decimals": 1,
-      "history": true, "chart": { "min": -5, "max": 40 }, "primary": true },
-    { "key": "op", "label": "Mode", "kind": "enum", "history": true, "primary": true,
+    {
+      "key": "t",
+      "label": "Temperature",
+      "unit": "°C",
+      "kind": "number",
+      "decimals": 1,
+      "history": true,
+      "chart": {
+        "min": -10,
+        "max": 45
+      },
+      "primary": true
+    },
+    {
+      "key": "sp",
+      "label": "Set-point",
+      "unit": "°C",
+      "kind": "number",
+      "decimals": 1,
+      "history": true,
+      "chart": {
+        "min": -5,
+        "max": 40
+      },
+      "primary": true
+    },
+    {
+      "key": "op",
+      "label": "Mode",
+      "kind": "enum",
+      "history": true,
+      "primary": true,
       "options": [
-        { "value": "auto", "label": "auto", "tone": "green" },
-        { "value": "manual", "label": "manual", "tone": "amber" },
-        { "value": "off", "label": "off", "tone": "dim" }
-      ] },
-    { "key": "h", "label": "Heater", "unit": "%", "kind": "number", "decimals": 0, "display": "meter",
-      "history": true, "chart": { "min": 0, "max": 100 }, "primary": true },
-    { "key": "th", "label": "Thermostat", "kind": "bool", "history": true },
-    { "key": "fan", "label": "PTC fan", "kind": "bool", "history": true },
-    { "key": "usb", "label": "USB output", "kind": "bool", "history": true, "primary": true },
-    { "key": "vin", "label": "Input", "unit": "V", "kind": "number", "decimals": 1,
-      "history": true, "chart": { "min": 18, "max": 30 }, "warn": { "below": 20, "above": 28 } },
-    { "key": "err", "label": "Errors", "kind": "bitmask", "default": 0, "history": true, "tone": "red",
+        {
+          "value": "auto",
+          "label": "auto",
+          "tone": "green"
+        },
+        {
+          "value": "manual",
+          "label": "manual",
+          "tone": "amber"
+        },
+        {
+          "value": "off",
+          "label": "off",
+          "tone": "dim"
+        }
+      ]
+    },
+    {
+      "key": "h",
+      "label": "Heater",
+      "unit": "%",
+      "kind": "number",
+      "decimals": 0,
+      "display": "meter",
+      "history": true,
+      "chart": {
+        "min": 0,
+        "max": 100
+      },
+      "primary": true
+    },
+    {
+      "key": "th",
+      "label": "Thermostat",
+      "kind": "bool",
+      "history": true
+    },
+    {
+      "key": "fan",
+      "label": "PTC fan",
+      "kind": "bool",
+      "history": true,
+      "primary": true
+    },
+    {
+      "key": "usb",
+      "label": "USB output",
+      "kind": "bool",
+      "history": true,
+      "primary": true
+    },
+    {
+      "key": "vin",
+      "label": "Input",
+      "unit": "V",
+      "kind": "number",
+      "decimals": 1,
+      "history": true,
+      "chart": {
+        "min": 18,
+        "max": 30
+      },
+      "warn": {
+        "below": 20,
+        "above": 28
+      },
+      "primary": true
+    },
+    {
+      "key": "err",
+      "label": "Errors",
+      "kind": "bitmask",
+      "default": 0,
+      "history": true,
+      "tone": "red",
       "bits": [
-        { "bit": 1, "label": "NTC open" },
-        { "bit": 2, "label": "NTC short" },
-        { "bit": 4, "label": "NTC latch" },
-        { "bit": 8, "label": "over-temp latch" },
-        { "bit": 16, "label": "comm watchdog" },
-        { "bit": 32, "label": "UART rx error" },
-        { "bit": 64, "label": "ESP lost" }
-      ] },
-    { "key": "board", "label": "Board", "kind": "bool", "group": "details",
-      "labels": { "true": "present", "false": "missing" } },
-    { "key": "mode", "label": "Board mode", "kind": "enum", "group": "details",
+        {
+          "bit": 1,
+          "label": "NTC open"
+        },
+        {
+          "bit": 2,
+          "label": "NTC short"
+        },
+        {
+          "bit": 4,
+          "label": "NTC latch"
+        },
+        {
+          "bit": 8,
+          "label": "over-temp latch"
+        },
+        {
+          "bit": 16,
+          "label": "comm watchdog"
+        },
+        {
+          "bit": 32,
+          "label": "UART rx error"
+        },
+        {
+          "bit": 64,
+          "label": "ESP lost"
+        }
+      ]
+    },
+    {
+      "key": "board",
+      "label": "Board",
+      "kind": "bool",
+      "group": "details",
+      "labels": {
+        "true": "present",
+        "false": "missing"
+      }
+    },
+    {
+      "key": "mode",
+      "label": "Board mode",
+      "kind": "enum",
+      "group": "details",
       "options": [
-        { "value": "L", "label": "L · thermostat" },
-        { "value": "R", "label": "R · manual" }
-      ] },
-    { "key": "man", "label": "Manual hold", "kind": "bool", "default": false, "group": "details" },
-    { "key": "btn", "label": "Buttons", "kind": "bitmask", "default": 0, "group": "details",
+        {
+          "value": "L",
+          "label": "L · thermostat"
+        },
+        {
+          "value": "R",
+          "label": "R · manual"
+        }
+      ]
+    },
+    {
+      "key": "man",
+      "label": "Manual hold",
+      "kind": "bool",
+      "default": false,
+      "group": "details"
+    },
+    {
+      "key": "btn",
+      "label": "Buttons",
+      "kind": "bitmask",
+      "default": 0,
+      "group": "details",
       "bits": [
-        { "bit": 1, "label": "power" },
-        { "bit": 2, "label": "purifier" },
-        { "bit": 4, "label": "up" },
-        { "bit": 8, "label": "down" }
-      ] },
-    { "key": "lls", "label": "Link loss", "kind": "enum", "group": "details",
+        {
+          "bit": 1,
+          "label": "power"
+        },
+        {
+          "bit": 2,
+          "label": "purifier"
+        },
+        {
+          "bit": 4,
+          "label": "up"
+        },
+        {
+          "bit": 8,
+          "label": "down"
+        }
+      ]
+    },
+    {
+      "key": "lls",
+      "label": "Link loss",
+      "kind": "enum",
+      "group": "details",
       "options": [
-        { "value": "ok", "label": "ok" },
-        { "value": "cooldown", "label": "cooldown", "tone": "amber" },
-        { "value": "off", "label": "heating off", "tone": "amber" }
-      ] },
-    { "key": "llp", "label": "Link-loss policy", "kind": "number", "decimals": 0, "group": "details" },
-    { "key": "age", "label": "Board line age", "unit": "s", "kind": "number", "decimals": 0, "group": "details" },
-    { "key": "up", "label": "Uptime", "unit": "s", "kind": "number", "decimals": 0, "group": "details", "display": "duration" },
-    { "key": "bfw", "label": "Board firmware", "kind": "text", "group": "info" },
-    { "key": "ver", "label": "Satellite firmware", "kind": "text", "group": "info" },
-    { "key": "rst", "label": "Reset reason", "kind": "text", "group": "details" }
+        {
+          "value": "ok",
+          "label": "ok"
+        },
+        {
+          "value": "cooldown",
+          "label": "cooldown",
+          "tone": "amber"
+        },
+        {
+          "value": "off",
+          "label": "heating off",
+          "tone": "amber"
+        }
+      ]
+    },
+    {
+      "key": "llp",
+      "label": "Link-loss policy",
+      "kind": "number",
+      "decimals": 0,
+      "group": "details"
+    },
+    {
+      "key": "age",
+      "label": "Board line age",
+      "unit": "s",
+      "kind": "number",
+      "decimals": 0,
+      "group": "details"
+    },
+    {
+      "key": "up",
+      "label": "Uptime",
+      "unit": "s",
+      "kind": "number",
+      "decimals": 0,
+      "group": "details",
+      "display": "duration"
+    },
+    {
+      "key": "bfw",
+      "label": "Board firmware",
+      "kind": "text",
+      "group": "info"
+    },
+    {
+      "key": "ver",
+      "label": "Satellite firmware",
+      "kind": "text",
+      "group": "info"
+    },
+    {
+      "key": "rst",
+      "label": "Reset reason",
+      "kind": "text",
+      "group": "details"
+    }
   ],
   "notes": [
-    { "when": { "key": "err", "mask": 64 }, "tone": "amber",
-      "text": "The board lost the ESP: the thermostat stays off until switched on again (Auto)." },
-    { "when": { "key": "op", "eq": "manual" }, "tone": "amber",
-      "text": "Manual mode on the board · Auto returns to the thermostat." },
-    { "when": { "all": [{ "key": "lls", "eq": "off" }, { "key": "op", "ne": "auto" }] }, "tone": "amber",
-      "text": "Last link loss switched the heating off; the thermostat stays off until Auto." },
-    { "when": { "all": [{ "key": "lls", "eq": "cooldown" }, { "key": "op", "ne": "auto" }] }, "tone": "amber",
-      "text": "Last link loss started the cooldown (cut short by the reconnect); thermostat off until Auto." }
+    {
+      "when": {
+        "key": "err",
+        "mask": 64
+      },
+      "tone": "amber",
+      "text": "The board lost the ESP: the thermostat stays off until switched on again (Auto)."
+    },
+    {
+      "when": {
+        "key": "op",
+        "eq": "manual"
+      },
+      "tone": "amber",
+      "text": "Manual mode on the board · Auto returns to the thermostat."
+    },
+    {
+      "when": {
+        "all": [
+          {
+            "key": "lls",
+            "eq": "off"
+          },
+          {
+            "key": "op",
+            "ne": "auto"
+          }
+        ]
+      },
+      "tone": "amber",
+      "text": "Last link loss switched the heating off; the thermostat stays off until Auto."
+    },
+    {
+      "when": {
+        "all": [
+          {
+            "key": "lls",
+            "eq": "cooldown"
+          },
+          {
+            "key": "op",
+            "ne": "auto"
+          }
+        ]
+      },
+      "tone": "amber",
+      "text": "Last link loss started the cooldown (cut short by the reconnect); thermostat off until Auto."
+    }
   ],
   "controls": [
-    { "id": "refresh", "label": "Refresh", "type": "button", "placement": "header", "icon": "refresh",
-      "command": { "name": "airmate_status", "params": { "sat_id": "$sat_id" } } },
-    { "id": "mode", "label": "Mode", "type": "enum", "value": "op",
-      "options": [ { "value": "auto", "label": "Auto" }, { "value": "off", "label": "Off" } ],
-      "command": { "name": "airmate_set", "params": { "sat_id": "$sat_id", "mode": "$value" } } },
-    { "id": "setpoint", "label": "Set-point", "type": "number", "value": "sp", "unit": "°C",
-      "min": -5, "max": 40, "step": 0.5, "decimals": 1, "default": 20,
-      "command": { "name": "airmate_set", "params": { "sat_id": "$sat_id", "setpoint": "$value" } } },
-    { "id": "usb", "label": "USB output", "type": "switch", "value": "usb",
-      "command": { "name": "airmate_set", "params": { "sat_id": "$sat_id", "usb": "$value" } } },
-    { "id": "manual", "label": "Apply manual", "type": "button", "advanced": true, "tone": "amber",
+    {
+      "id": "refresh",
+      "label": "Refresh",
+      "type": "button",
+      "placement": "header",
+      "icon": "refresh",
+      "command": {
+        "name": "airmate_status",
+        "params": {
+          "sat_id": "$sat_id"
+        }
+      }
+    },
+    {
+      "id": "mode",
+      "label": "Mode",
+      "type": "enum",
+      "value": "op",
+      "options": [
+        {
+          "value": "auto",
+          "label": "Auto"
+        },
+        {
+          "value": "off",
+          "label": "Off"
+        }
+      ],
+      "command": {
+        "name": "airmate_set",
+        "params": {
+          "sat_id": "$sat_id",
+          "mode": "$value"
+        }
+      }
+    },
+    {
+      "id": "setpoint",
+      "label": "Set-point",
+      "type": "number",
+      "value": "sp",
+      "unit": "°C",
+      "min": -5,
+      "max": 40,
+      "step": 0.5,
+      "decimals": 1,
+      "default": 20,
+      "command": {
+        "name": "airmate_set",
+        "params": {
+          "sat_id": "$sat_id",
+          "setpoint": "$value"
+        }
+      }
+    },
+    {
+      "id": "usb",
+      "label": "USB output",
+      "type": "switch",
+      "value": "usb",
+      "command": {
+        "name": "airmate_set",
+        "params": {
+          "sat_id": "$sat_id",
+          "usb": "$value"
+        }
+      }
+    },
+    {
+      "id": "manual",
+      "label": "Apply manual",
+      "type": "button",
+      "advanced": true,
+      "tone": "amber",
       "confirm": "Drive the heater manually? The thermostat stops regulating until Auto.",
       "fields": [
-        { "id": "heat", "label": "Heater duty", "type": "number", "unit": "%", "min": 0, "max": 100, "step": 5, "decimals": 0, "default": 0, "input": "slider" },
-        { "id": "fan", "label": "Fan", "type": "switch", "default": true }
+        {
+          "id": "heat",
+          "label": "Heater duty",
+          "type": "number",
+          "unit": "%",
+          "min": 0,
+          "max": 100,
+          "step": 5,
+          "decimals": 0,
+          "default": 0,
+          "input": "slider"
+        },
+        {
+          "id": "fan",
+          "label": "Fan",
+          "type": "switch",
+          "default": true
+        }
       ],
-      "command": { "name": "airmate_set",
-                   "params": { "sat_id": "$sat_id", "mode": "manual", "heat": "$field.heat", "fan": "$field.fan" } } },
-    { "id": "local", "label": "Leave manual", "type": "button", "advanced": true,
+      "command": {
+        "name": "airmate_set",
+        "params": {
+          "sat_id": "$sat_id",
+          "mode": "manual",
+          "heat": "$field.heat",
+          "fan": "$field.fan"
+        }
+      }
+    },
+    {
+      "id": "local",
+      "label": "Leave manual",
+      "type": "button",
+      "advanced": true,
       "hint": "board thermostat in charge, on/off unchanged",
-      "command": { "name": "airmate_local", "params": { "sat_id": "$sat_id" } } },
-    { "id": "display", "label": "Send text", "type": "button", "advanced": true,
+      "command": {
+        "name": "airmate_local",
+        "params": {
+          "sat_id": "$sat_id"
+        }
+      }
+    },
+    {
+      "id": "display",
+      "label": "Send text",
+      "type": "button",
+      "advanced": true,
       "hint": "custom text puts the board in manual mode; \"auto\" hands the display back",
       "fields": [
-        { "id": "text", "label": "Display text", "type": "text", "max_length": 8, "placeholder": "≤4",
-          "pattern": "^(auto|\\.*([\\x20-\\x2d\\x2f-\\x7e]\\.*){0,4})$", "default": "" },
-        { "id": "bright", "label": "Bright", "type": "number", "min": 1, "max": 8, "step": 1, "decimals": 0, "default": 4 }
+        {
+          "id": "text",
+          "label": "Display text",
+          "type": "text",
+          "max_length": 8,
+          "placeholder": "≤4",
+          "pattern": "^(auto|\\.*([\\x20-\\x2d\\x2f-\\x7e]\\.*){0,4})$",
+          "default": ""
+        },
+        {
+          "id": "bright",
+          "label": "Bright",
+          "type": "number",
+          "min": 1,
+          "max": 8,
+          "step": 1,
+          "decimals": 0,
+          "default": 4
+        }
       ],
-      "command": { "name": "airmate_display",
-                   "params": { "sat_id": "$sat_id", "text": "$field.text", "bright": "$field.bright" } } },
-    { "id": "bright", "label": "Brightness only", "type": "button", "advanced": true,
+      "command": {
+        "name": "airmate_display",
+        "params": {
+          "sat_id": "$sat_id",
+          "text": "$field.text",
+          "bright": "$field.bright"
+        }
+      }
+    },
+    {
+      "id": "bright",
+      "label": "Brightness only",
+      "type": "button",
+      "advanced": true,
       "fields": [
-        { "id": "bright", "label": "Bright", "type": "number", "min": 1, "max": 8, "step": 1, "decimals": 0, "default": 4 }
+        {
+          "id": "bright",
+          "label": "Bright",
+          "type": "number",
+          "min": 1,
+          "max": 8,
+          "step": 1,
+          "decimals": 0,
+          "default": 4
+        }
       ],
-      "command": { "name": "airmate_display", "params": { "sat_id": "$sat_id", "bright": "$field.bright" } } }
+      "command": {
+        "name": "airmate_display",
+        "params": {
+          "sat_id": "$sat_id",
+          "bright": "$field.bright"
+        }
+      }
+    }
   ]
 }
